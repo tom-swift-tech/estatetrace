@@ -23,6 +23,14 @@ pub async fn run_scan_for(state: &AppState, subscription_ids: Option<&[String]>)
     info!("starting scan {scan_id}");
 
     let scope = db::resolve_effective_scope(&state.pool).await?;
+    // Joins follow the whole tracked scope. A scan limited to some subscriptions still
+    // needs VNets that live in the other tracked subscriptions (AC-P5-2 excludes only
+    // subscriptions the operator left untracked).
+    let tracked_ids: Vec<String> = scope
+        .iter()
+        .filter(|r| r.decision == DecisionKind::Track)
+        .map(|r| r.subscription.id.as_str().to_string())
+        .collect();
     let tracked: Vec<_> = scope
         .into_iter()
         .filter(|r| r.decision == DecisionKind::Track)
@@ -112,10 +120,6 @@ pub async fn run_scan_for(state: &AppState, subscription_ids: Option<&[String]>)
     }
 
     // A failed pack write rolls back that pack only; the scan is then partial (spec §7).
-    let tracked_ids: Vec<String> = tracked
-        .iter()
-        .map(|r| r.subscription.id.as_str().to_string())
-        .collect();
     let eval_error = match evaluate_active_packs(
         state,
         &scan_id,
