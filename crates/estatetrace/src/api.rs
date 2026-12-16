@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use estatetrace_azure::{discover_tenants_and_subscriptions, suggested_offer_searches};
 use estatetrace_core::*;
 use estatetrace_db as db;
@@ -43,6 +43,8 @@ pub fn router(state: AppState) -> Router {
         .route("/coverage", get(coverage))
         .route("/inbox", get(inbox))
         .route("/compliance", get(compliance_summary))
+        .route("/exceptions", get(list_exceptions_api).post(create_exception))
+        .route("/dispositions", get(list_dispositions_api).post(create_disposition))
         .route("/classification/rules", get(list_class_rules).post(save_class_rule))
         .route("/packs", get(list_packs).post(import_pack))
         .route("/packs/pilot", post(load_pilot))
@@ -98,30 +100,34 @@ fn require_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCo
     }
 }
 
+/// Strict Origin check for CORS and mutations.
+/// Parses as a URL; requires http/https, no userinfo, an exact loopback host,
+/// and (when `expected_port` is set) a matching port.
 fn is_loopback_origin_for_port(origin: &str, expected_port: Option<u16>) -> bool {
-    let Ok(uri) = origin.parse::<http::Uri>() else {
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(origin) else {
         return false;
     };
-    if uri.scheme_str() != Some("http") {
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return false,
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    if uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("") != ""
-        && uri.path_and_query().map(|pq| pq.as_str()) != Some("/")
-    {
-        return false;
-    }
-    let Some(authority) = uri.authority() else {
-        return false;
+    let host_ok = match parsed.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(url::Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
     };
-    // Reject userinfo such as http://localhost@evil.example
-    if authority.as_str().contains('@') {
-        return false;
-    }
-    if !matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]") {
+    if !host_ok {
         return false;
     }
     if let Some(port) = expected_port {
-        let origin_port = authority.port_u16().unwrap_or(80);
+        let origin_port = parsed.port_or_known_default().unwrap_or(80);
         if origin_port != port {
             return false;
         }
@@ -129,6 +135,12 @@ fn is_loopback_origin_for_port(origin: &str, expected_port: Option<u16>) -> bool
     true
 }
 
+#[cfg(test)]
+fn is_loopback_origin(origin: &str) -> bool {
+    is_loopback_origin_for_port(origin, None)
+}
+
+#[cfg(test)]
 fn origin_ok(headers: &HeaderMap) -> bool {
     origin_ok_for_port(headers, None)
 }
@@ -388,10 +400,24 @@ async fn resource_timeline(
     let coverage = db::list_coverage(&state.pool)
         .await
         .unwrap_or_default();
+    let now = Utc::now();
+    let triage = triage_with_history(&evals, now);
+    let exceptions = db::list_exceptions(&state.pool, Some(&decoded))
+        .await
+        .unwrap_or_default();
+    let mut dispositions = Vec::new();
+    for e in &evals {
+        if let Ok(Some(d)) = db::latest_disposition_for_evaluation(&state.pool, &e.id).await {
+            dispositions.push(d);
+        }
+    }
     Ok(Json(json!({
         "resource": obs,
         "changes": changes,
         "evaluations": evals,
+        "triage": triage,
+        "exceptions": exceptions,
+        "dispositions": dispositions,
         "tickets": tickets,
         "coverage": coverage,
     })))
@@ -467,6 +493,17 @@ async fn inbox(
         }
     }
 
+    let last_visit = db::meta_get(&state.pool, "last_visit")
+        .await
+        .ok()
+        .flatten();
+    let last_visit_dt = last_visit.as_ref().and_then(|s| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc))
+    });
+    let now = Utc::now();
+
     let mut rows = Vec::new();
     for ch in changes {
         if !tracked.iter().any(|t| t == ch.subscription_id.as_str()) {
@@ -511,38 +548,61 @@ async fn inbox(
                 continue;
             }
         }
+        let triage = triage_with_history(&resource_evals, now);
+        let disposition = if let Some(ref ev) = related_eval {
+            db::latest_disposition_for_evaluation(&state.pool, &ev.id)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let since_last_visit = last_visit_dt
+            .map(|lv| ch.times.observation_time > lv)
+            .unwrap_or(true);
         rows.push(json!({
             "change": ch,
             "classification": class,
             "evaluation": related_eval,
             "evaluations": resource_evals,
+            "triage": triage,
+            "disposition": disposition,
             "resource": obs,
+            "since_last_visit": since_last_visit,
         }));
     }
 
-    // Elevate unresolved / failing
+    // Elevate actionable / awaiting / unresolved; stable tie-break by observation time desc.
     rows.sort_by(|a, b| {
-        let af = a
-            .pointer("/evaluation/outcome")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let bf = b
-            .pointer("/evaluation/outcome")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let rank = |o: &str| match o {
-            "fail" => 0,
-            "unknown" => 1,
-            _ => 2,
+        let rank = |row: &Value| {
+            let state = row
+                .pointer("/triage/state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match state {
+                "actionable" => 0,
+                "awaiting_grace" => 1,
+                "fail" | "unknown" => 2,
+                "verified_corrected" => 3,
+                _ => 4,
+            }
         };
-        rank(af).cmp(&rank(bf))
+        let cmp = rank(a).cmp(&rank(b));
+        if cmp != std::cmp::Ordering::Equal {
+            return cmp;
+        }
+        let at = a
+            .pointer("/change/times/observation_time")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let bt = b
+            .pointer("/change/times/observation_time")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        bt.cmp(at)
     });
 
-    let last_visit = db::meta_get(&state.pool, "last_visit")
-        .await
-        .ok()
-        .flatten();
-    let _ = db::meta_set(&state.pool, "last_visit", &Utc::now().to_rfc3339()).await;
+    let _ = db::meta_set(&state.pool, "last_visit", &now.to_rfc3339()).await;
 
     Ok(Json(json!({
         "rows": rows,
@@ -577,17 +637,145 @@ async fn compliance_summary(
             EvalOutcome::Inapplicable => inapplicable += 1,
         }
     }
-    let exceptions = db::count_active_exceptions(&state.pool).await.unwrap_or(0);
+    let now = Utc::now();
+    let mut actionable = 0;
+    let mut awaiting_grace = 0;
+    let mut verified = 0;
+    // Group by resource+control for triage history (tracked subscriptions only)
+    let mut by_key: std::collections::HashMap<(String, String), Vec<Evaluation>> =
+        std::collections::HashMap::new();
+    for (sub_id, e) in &evals {
+        if !tracked.iter().any(|t| t == sub_id) {
+            continue;
+        }
+        by_key
+            .entry((e.resource_id.as_str().to_string(), e.control_id.clone()))
+            .or_default()
+            .push(e.clone());
+    }
+    for (_k, hist) in &by_key {
+        if let Some(info) = triage_with_history(hist, now) {
+            match info.state {
+                TriageState::Actionable => actionable += 1,
+                TriageState::AwaitingGrace => awaiting_grace += 1,
+                TriageState::VerifiedCorrected => verified += 1,
+                _ => {}
+            }
+        }
+    }
+    let exceptions = db::count_active_exceptions(&state.pool)
+        .await
+        .unwrap_or(0);
+
     Ok(Json(json!({
         "passing": pass,
         "failing": fail,
         "unknown": unknown,
         "inapplicable": inapplicable,
         "exceptions": exceptions,
-        "pending_remediation": fail,
-        "freshness": Utc::now(),
+        "pending_remediation": actionable,
+        "awaiting_grace": awaiting_grace,
+        "verified_corrected": verified,
+        "freshness": now,
         "scope": tracked,
     })))
+}
+
+#[derive(Deserialize)]
+struct ExceptionCreate {
+    resource_id: String,
+    control_id: String,
+    reason: Option<String>,
+    approved_by: Option<String>,
+    expires_at: Option<String>,
+}
+
+async fn create_exception(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ExceptionCreate>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let expires_at = body
+        .expires_at
+        .as_ref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let ex = ExceptionRecord {
+        id: Uuid::new_v4().to_string(),
+        resource_id: body.resource_id,
+        control_id: body.control_id,
+        reason: body.reason,
+        approved_by: body.approved_by,
+        expires_at,
+        created_at: Utc::now(),
+    };
+    db::insert_exception(&state.pool, &ex)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "exception": ex })))
+}
+
+#[derive(Deserialize)]
+struct ExceptionListQuery {
+    resource_id: Option<String>,
+}
+
+async fn list_exceptions_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ExceptionListQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    require_session(&state, &headers)?;
+    let rows = db::list_exceptions(&state.pool, q.resource_id.as_deref())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "exceptions": rows })))
+}
+
+#[derive(Deserialize)]
+struct DispositionCreate {
+    evaluation_id: String,
+    owner: Option<String>,
+    disposition: String,
+    ticket_ref: Option<String>,
+}
+
+async fn create_disposition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<DispositionCreate>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let d = DispositionRecord {
+        id: Uuid::new_v4().to_string(),
+        evaluation_id: body.evaluation_id,
+        owner: body.owner,
+        disposition: body.disposition,
+        ticket_ref: body.ticket_ref,
+        created_at: Utc::now(),
+    };
+    db::insert_disposition(&state.pool, &d)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "disposition": d })))
+}
+
+#[derive(Deserialize)]
+struct DispositionListQuery {
+    evaluation_id: Option<String>,
+}
+
+async fn list_dispositions_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DispositionListQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    require_session(&state, &headers)?;
+    let rows = db::list_dispositions(&state.pool, q.evaluation_id.as_deref())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "dispositions": rows })))
 }
 
 async fn list_class_rules(
@@ -1368,6 +1556,8 @@ struct ChatAskReq {
     question: String,
     include_ticket_notes: Option<bool>,
     environment: Option<String>,
+    subscription_id: Option<String>,
+    severity: Option<String>,
 }
 
 async fn chat_ask(
@@ -1416,9 +1606,29 @@ async fn chat_ask(
         if !tracked.iter().any(|t| t == r.subscription_id.as_str()) {
             continue;
         }
+        if let Some(ref sid) = req.subscription_id {
+            if r.subscription_id.as_str() != sid {
+                continue;
+            }
+        }
         let class = classify_resource(&r, &rules);
         if let Some(ref env) = req.environment {
             if class.environment.as_str() != env {
+                continue;
+            }
+        }
+        let worst_eval = evals_by_resource
+            .get(r.resource_id.as_str())
+            .and_then(|list| {
+                list.iter().min_by_key(|e| match e.outcome {
+                    EvalOutcome::Fail => 0,
+                    EvalOutcome::Unknown => 1,
+                    EvalOutcome::Pass => 2,
+                    EvalOutcome::Inapplicable => 3,
+                })
+            });
+        if let Some(ref sev) = req.severity {
+            if worst_eval.map(|e| e.severity.as_str() != sev).unwrap_or(true) {
                 continue;
             }
         }
@@ -1432,21 +1642,12 @@ async fn chat_ask(
         if tickets.is_empty() {
             gaps.push(format!("no ticket link for {}", r.resource_id));
         }
-        let worst_eval = evals_by_resource
-            .get(r.resource_id.as_str())
-            .and_then(|list| {
-                list.iter().min_by_key(|e| match e.outcome {
-                    EvalOutcome::Fail => 0,
-                    EvalOutcome::Unknown => 1,
-                    EvalOutcome::Pass => 2,
-                    EvalOutcome::Inapplicable => 3,
-                })
-            });
         records.push(json!({
             "resource_id": r.resource_id,
             "name": r.name,
             "subscription_id": r.subscription_id,
             "observation_time": r.observation_time,
+            "environment": class.environment,
             "compliance": worst_eval.map(|e| e.control_id.as_str()),
             "outcome": worst_eval.map(|e| e.outcome.as_str()),
             "severity": worst_eval.map(|e| e.severity.as_str()),
@@ -1475,7 +1676,12 @@ async fn chat_ask(
 
     let ctx = ApprovedChatContext {
         question: req.question,
-        view_filters: json!({ "environment": req.environment, "tracked_only": true }),
+        view_filters: json!({
+            "environment": req.environment,
+            "subscription_id": req.subscription_id,
+            "severity": req.severity,
+            "tracked_only": true
+        }),
         records,
         evidence_time: Some(Utc::now().to_rfc3339()),
         gaps,
@@ -1751,6 +1957,10 @@ mod auth_tests {
         assert!(origin_ok(&headers));
         headers.insert("origin", "http://localhost:5173".parse().unwrap());
         assert!(origin_ok(&headers));
+        headers.insert("origin", "https://127.0.0.1".parse().unwrap());
+        assert!(origin_ok(&headers));
+        headers.insert("origin", "http://[::1]:8787".parse().unwrap());
+        assert!(origin_ok(&headers));
         headers.insert("origin", "https://evil.example".parse().unwrap());
         assert!(!origin_ok(&headers));
         headers.insert("origin", "http://localhost.evil.example".parse().unwrap());
@@ -1767,5 +1977,21 @@ mod auth_tests {
         assert!(is_loopback_origin_for_port("http://localhost:8787", Some(8787)));
         assert!(!is_loopback_origin_for_port("http://127.0.0.1:3000", Some(8787)));
         assert!(!is_loopback_origin_for_port("http://localhost:5173", Some(8787)));
+    }
+
+    #[test]
+    fn origin_helper_rejects_lookalikes_and_userinfo() {
+        assert!(!is_loopback_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_loopback_origin("http://localhost.evil.example"));
+        assert!(!is_loopback_origin("http://127.0.0.1@evil.example"));
+        assert!(!is_loopback_origin("http://localhost@evil.example"));
+        assert!(!is_loopback_origin("null"));
+        assert!(!is_loopback_origin("not-a-url"));
+        assert!(!is_loopback_origin("ftp://127.0.0.1"));
+        assert!(!is_loopback_origin("http://192.168.1.1"));
+        assert!(!is_loopback_origin("http://0.0.0.0"));
+        assert!(is_loopback_origin("http://127.0.0.1:8787"));
+        assert!(is_loopback_origin("http://localhost"));
+        assert!(is_loopback_origin("http://[::1]"));
     }
 }

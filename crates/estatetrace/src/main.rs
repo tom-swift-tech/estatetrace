@@ -108,9 +108,17 @@ async fn main() -> Result<()> {
 /// Minimal opener without extra crate dependency issues on Windows.
 mod open {
     pub fn that(url: &str) -> std::io::Result<()> {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map(|_| ())
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn()
+                .map(|_| ())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Ok(())
+        }
     }
 }

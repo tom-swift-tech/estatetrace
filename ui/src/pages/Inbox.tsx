@@ -1,39 +1,35 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../api";
-import type {
-  ChatAskResponse,
-  InboxResponse,
-  InboxRow,
-  QueuesResponse,
-  SavedView,
-} from "../types";
+import { api, InboxResponse, InboxRow } from "../api";
+import type { QueuesResponse, SavedView } from "../types";
 
 export default function Inbox() {
   const [rows, setRows] = useState<InboxRow[]>([]);
-  const [lastVisit, setLastVisit] = useState<string | null>(null);
   const [env, setEnv] = useState("prod");
   const [severity, setSeverity] = useState("");
-  const [search, setSearch] = useState("");
+  const [subscriptionId, setSubscriptionId] = useState("");
   const [groupBy, setGroupBy] = useState<"none" | "subscription" | "environment">("none");
   const [views, setViews] = useState<SavedView[]>([]);
   const [viewName, setViewName] = useState("");
   const [queues, setQueues] = useState<QueuesResponse | null>(null);
-  const [showAsk, setShowAsk] = useState(false);
-  const [question, setQuestion] = useState("");
-  const [chatResp, setChatResp] = useState<ChatAskResponse | null>(null);
-  const [chatLoading, setChatLoading] = useState(false);
+  const [lastVisit, setLastVisit] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [ask, setAsk] = useState("");
+  const [answer, setAnswer] = useState<unknown>(null);
+  const [askBusy, setAskBusy] = useState(false);
 
   async function load() {
     try {
       const params = new URLSearchParams();
       if (env) params.set("environment", env);
       if (severity) params.set("severity", severity);
-      const q = params.toString() ? `?${params.toString()}` : "";
+      if (subscriptionId.trim()) {
+        params.set("subscription_id", subscriptionId.trim());
+      }
+      const q = params.toString() ? `?${params}` : "";
       const data = await api<InboxResponse>(`/inbox${q}`);
       setRows(data.rows || []);
-      setLastVisit(data.last_visit);
+      setLastVisit(data.last_visit ?? null);
       setError("");
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
@@ -42,7 +38,7 @@ export default function Inbox() {
 
   useEffect(() => {
     load();
-  }, [env, severity]);
+  }, [env, severity, subscriptionId]);
 
   useEffect(() => {
     api<{ views: SavedView[] }>("/views")
@@ -53,32 +49,22 @@ export default function Inbox() {
       .catch(() => {});
   }, []);
 
-  const filteredRows = useMemo(() => {
-    if (!search.trim()) return rows;
-    const needle = search.toLowerCase();
-    return rows.filter(
-      (r) =>
-        (r.resource?.name || "").toLowerCase().includes(needle) ||
-        r.change.resource_id.toLowerCase().includes(needle) ||
-        (r.resource?.resource_type || "").toLowerCase().includes(needle) ||
-        r.change.label.toLowerCase().includes(needle),
-    );
-  }, [rows, search]);
+  const sinceCount = rows.filter((r) => r.since_last_visit).length;
 
   const grouped = useMemo(() => {
-    if (groupBy === "none") return [["All changes", filteredRows] as const];
+    if (groupBy === "none") return [["All changes", rows] as const];
     const map = new Map<string, InboxRow[]>();
-    for (const r of filteredRows) {
+    for (const r of rows) {
       const key =
         groupBy === "subscription"
-          ? r.change.subscription_id
+          ? r.change?.subscription_id || r.resource?.subscription_id || "unknown"
           : r.classification?.environment || "unknown";
       const list = map.get(key) || [];
       list.push(r);
       map.set(key, list);
     }
     return Array.from(map.entries());
-  }, [filteredRows, groupBy]);
+  }, [rows, groupBy]);
 
   async function saveCurrentView() {
     if (!viewName.trim()) return;
@@ -90,6 +76,7 @@ export default function Inbox() {
         filter: {
           environment: env || null,
           severity: severity || null,
+          subscription_id: subscriptionId.trim() || null,
           tracked_resources_only: true,
         },
         group_by: groupBy === "none" ? null : groupBy,
@@ -105,6 +92,7 @@ export default function Inbox() {
   function applySavedView(v: SavedView) {
     setEnv(v.filter.environment ?? "");
     setSeverity(v.filter.severity ?? "");
+    setSubscriptionId(v.filter.subscription_id ?? "");
     if (v.group_by === "subscription" || v.group_by === "environment") {
       setGroupBy(v.group_by);
     } else {
@@ -113,27 +101,26 @@ export default function Inbox() {
   }
 
   async function askAboutView() {
-    if (!question.trim()) return;
-    setChatLoading(true);
+    setAskBusy(true);
     try {
-      const resp = await api<ChatAskResponse>("/connectors/chat/ask", {
+      const data = await api("/connectors/chat/ask", {
         method: "POST",
         body: JSON.stringify({
-          question: question.trim(),
+          question: ask,
           environment: env || null,
+          severity: severity || null,
+          subscription_id: subscriptionId.trim() || null,
           include_ticket_notes: false,
         }),
       });
-      setChatResp(resp);
+      setAnswer(data);
     } catch (e: unknown) {
-      setChatResp({
-        error:
-          e instanceof Error
-            ? `${e.message} (BYOK chat connector optional — configure in Settings)`
-            : "Chat unavailable",
+      setAnswer({
+        error: e instanceof Error ? e.message : String(e),
+        gaps: ["chat unavailable or not configured"],
       });
     } finally {
-      setChatLoading(false);
+      setAskBusy(false);
     }
   }
 
@@ -175,7 +162,10 @@ export default function Inbox() {
         </label>
         <label>
           Severity
-          <select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+          <select
+            value={severity}
+            onChange={(e) => setSeverity(e.target.value)}
+          >
             <option value="">All</option>
             <option value="critical">Critical</option>
             <option value="high">High</option>
@@ -197,11 +187,11 @@ export default function Inbox() {
           </select>
         </label>
         <label>
-          Filter
+          Subscription ID
           <input
-            placeholder="Search resource or type…"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Paste subscription GUID"
+            value={subscriptionId}
+            onChange={(e) => setSubscriptionId(e.target.value)}
           />
         </label>
         <button onClick={load}>Refresh</button>
@@ -213,9 +203,6 @@ export default function Inbox() {
           }}
         >
           Run scan
-        </button>
-        <button className="secondary" onClick={() => setShowAsk((s) => !s)}>
-          {showAsk ? "Hide chat" : "Ask about this view"}
         </button>
       </div>
 
@@ -250,37 +237,13 @@ export default function Inbox() {
         >
           Save view
         </button>
-        {lastVisit && (
-          <span className="muted">Last visit: {lastVisit}</span>
-        )}
       </div>
 
-      {showAsk && (
-        <div className="panel">
-          <strong>Ask about this view (scope: {env || "all"})</strong>
-          <div className="toolbar" style={{ marginTop: "0.5rem", marginBottom: 0 }}>
-            <input
-              placeholder="e.g. Which production resources failed tagging controls?"
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-            />
-            <button disabled={chatLoading || !question.trim()} onClick={askAboutView}>
-              {chatLoading ? "Asking…" : "Ask"}
-            </button>
-          </div>
-          {chatResp && (
-            <div style={{ marginTop: "0.75rem" }}>
-              {chatResp.error && <div className="muted">{chatResp.error}</div>}
-              {chatResp.answer && <div>{chatResp.answer}</div>}
-              {chatResp.gaps && chatResp.gaps.length > 0 && (
-                <div className="muted" style={{ marginTop: "0.4rem" }}>
-                  Gaps ({chatResp.gaps.length}): {chatResp.gaps.slice(0, 3).join("; ")}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      <div className="muted" style={{ marginBottom: "0.75rem" }}>
+        {lastVisit
+          ? `${sinceCount} change(s) since last visit (${lastVisit})`
+          : "First visit — all rows marked since last visit"}
+      </div>
 
       {error && <div className="panel">{error}</div>}
 
@@ -298,48 +261,58 @@ export default function Inbox() {
                 <th>Resource</th>
                 <th>Change</th>
                 <th>Environment</th>
-                <th>Compliance</th>
+                <th>Triage</th>
               </tr>
             </thead>
             <tbody>
               {groupRows.map((r) => (
-                <tr key={r.change.id}>
+                <tr key={r.change?.id}>
                   <td>
-                    <div>{r.change.times.observation_time}</div>
+                    <div>{r.change?.times?.observation_time}</div>
                     <div className="muted">
-                      {r.change.times.event_time || "—"}
+                      {r.change?.times?.event_time || "—"}
                     </div>
+                    {r.since_last_visit && (
+                      <span className="badge since">Since last visit</span>
+                    )}
                   </td>
                   <td>
                     <Link
-                      to={`/resources/${encodeURIComponent(r.change.resource_id)}`}
+                      to={`/resources/${encodeURIComponent(r.change?.resource_id || "")}`}
                     >
-                      {r.resource?.name || r.change.resource_id}
+                      {r.resource?.name || r.change?.resource_id}
                     </Link>
                     <div className="muted">{r.resource?.resource_type}</div>
                   </td>
-                  <td>{r.change.label}</td>
+                  <td>{r.change?.label}</td>
                   <td>
-                    <span className={`badge ${r.classification?.environment || ""}`}>
+                    <span
+                      className={`badge ${r.classification?.environment || ""}`}
+                    >
                       {r.classification?.environment}
                     </span>
-                    {r.classification?.missing_tag && (
-                      <span className="badge unknown" style={{ marginLeft: 4 }}>
-                        missing env tag
-                      </span>
-                    )}
                     <div className="muted">{r.classification?.reason}</div>
                   </td>
                   <td>
-                    {r.evaluation ? (
+                    {r.triage ? (
                       <>
-                        <span className={`badge ${r.evaluation.outcome}`}>
-                          {r.evaluation.outcome}
+                        <span className={`badge ${r.triage.state}`}>
+                          {r.triage.state}
                         </span>
-                        <div className="muted">
-                          {r.evaluation.control_id}@{r.evaluation.control_revision}
-                        </div>
+                        <div className="muted">{r.triage.reason}</div>
+                        {r.disposition && (
+                          <div className="muted">
+                            {r.disposition.disposition}
+                            {r.disposition.owner
+                              ? ` · ${r.disposition.owner}`
+                              : ""}
+                          </div>
+                        )}
                       </>
+                    ) : r.evaluation ? (
+                      <span className={`badge ${r.evaluation.outcome}`}>
+                        {r.evaluation.outcome}
+                      </span>
                     ) : (
                       "—"
                     )}
@@ -349,7 +322,7 @@ export default function Inbox() {
               {!groupRows.length && (
                 <tr>
                   <td colSpan={5} className="muted">
-                    No matching changes yet. Refresh Azure scope, track a
+                    No production changes yet. Refresh Azure scope, track a
                     subscription, and run a scan.
                   </td>
                 </tr>
@@ -358,6 +331,27 @@ export default function Inbox() {
           </table>
         </div>
       ))}
+
+      <div className="panel" style={{ marginTop: "1.25rem" }}>
+        <strong>Ask about this view</strong>
+        <div className="muted" style={{ marginBottom: "0.5rem" }}>
+          Uses current inbox filters. Ticket notes stay opt-in (off).
+        </div>
+        <textarea
+          rows={3}
+          value={ask}
+          onChange={(e) => setAsk(e.target.value)}
+          placeholder="How many actionable findings are in this view?"
+        />
+        <div className="toolbar">
+          <button disabled={!ask.trim() || askBusy} onClick={askAboutView}>
+            {askBusy ? "Asking…" : "Ask"}
+          </button>
+        </div>
+        {answer != null && (
+          <div className="pre">{JSON.stringify(answer, null, 2)}</div>
+        )}
+      </div>
     </div>
   );
 }

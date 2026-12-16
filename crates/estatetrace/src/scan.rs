@@ -175,7 +175,6 @@ pub async fn run_scan(state: &AppState) -> Result<()> {
         all_obs.extend(collected);
     }
 
-    // Evaluate active packs
     if let Err(e) = evaluate_active_packs(state, &all_obs).await {
         warn!("evaluation failed: {e}");
     }
@@ -208,7 +207,8 @@ async fn evaluate_active_packs(state: &AppState, resources: &[ResourceObservatio
         } else {
             parse_pack_json(&content.to_string())?
         };
-        let evals = evaluate_pack_on_resources_with_rules(&pack.controls, &revision, resources, &rules);
+        let evals =
+            evaluate_pack_on_resources_with_rules(&pack.controls, &revision, resources, &rules);
         for ev in evals {
             db::insert_evaluation(&state.pool, &ev).await?;
         }
