@@ -43,7 +43,10 @@ pub struct ChatClient {
 impl ChatClient {
     pub fn connect(config: ChatConfig, key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .expect("http client"),
             config,
             key,
         }
@@ -104,6 +107,9 @@ impl ChatClient {
         });
 
         let mut url = self.config.gateway_url.clone();
+        if !url.trim().starts_with("https://") {
+            return Err(anyhow!("chat gateway_url must use https://"));
+        }
         if let Some(ver) = &self.config.api_version {
             if !url.contains("api-version") {
                 let sep = if url.contains('?') { '&' } else { '?' };

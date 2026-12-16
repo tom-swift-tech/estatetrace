@@ -47,11 +47,14 @@ pub async fn discover_tenants_and_subscriptions() -> Result<(Vec<TenantInfo>, Ve
     }
 
     let accounts: Vec<AzAccount> = az_json(&["account", "list", "-o", "json"]).await?;
+    // Bulk-fetch subscription metadata (quotaId + tags) in one paginated ARM call instead of N+1 az CLI spawns.
+    let sub_meta = fetch_all_subscription_meta().await.unwrap_or_default();
     let mut subscriptions = Vec::with_capacity(accounts.len());
     for a in accounts {
-        let (quota_id, tags) = fetch_subscription_meta(&a.id)
-            .await
-            .unwrap_or((None, Value::Object(Default::default())));
+        let (quota_id, tags) = sub_meta
+            .get(&a.id.to_ascii_lowercase())
+            .cloned()
+            .unwrap_or_else(|| (None, Value::Object(Default::default())));
         let tid = TenantId::new(a.tenant_id.clone());
         if !tenants.iter().any(|t| t.id == tid) {
             tenants.push(TenantInfo {
@@ -80,9 +83,17 @@ pub async fn discover_tenants_and_subscriptions() -> Result<(Vec<TenantInfo>, Ve
     Ok((tenants, subscriptions))
 }
 
-async fn fetch_subscription_meta(sub_id: &str) -> Result<(Option<String>, Value)> {
+async fn fetch_all_subscription_meta() -> Result<std::collections::HashMap<String, (Option<String>, Value)>> {
     #[derive(Deserialize)]
-    struct Sub {
+    struct SubList {
+        value: Option<Vec<SubItem>>,
+        #[serde(rename = "nextLink")]
+        next_link: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct SubItem {
+        #[serde(rename = "subscriptionId")]
+        subscription_id: String,
         #[serde(rename = "subscriptionPolicies")]
         subscription_policies: Option<SubPolicies>,
         tags: Option<Value>,
@@ -93,39 +104,25 @@ async fn fetch_subscription_meta(sub_id: &str) -> Result<(Option<String>, Value)
         quota_id: Option<String>,
     }
 
-    let uri = format!(
-        "https://management.azure.com/subscriptions/{sub_id}?api-version=2022-12-01"
-    );
-    let s: Sub = match az_json(&[
-        "account",
-        "subscription",
-        "show",
-        "--subscription",
-        sub_id,
-        "-o",
-        "json",
-    ])
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => {
-            az_json(&[
-                "rest",
-                "--method",
-                "get",
-                "--uri",
-                &uri,
-                "-o",
-                "json",
-            ])
-            .await?
+    let mut out = std::collections::HashMap::new();
+    let mut uri = "https://management.azure.com/subscriptions?api-version=2022-12-01".to_string();
+    for _ in 0..20 {
+        let page: SubList = az_json(&["rest", "--method", "get", "--uri", &uri, "-o", "json"]).await?;
+        for s in page.value.unwrap_or_default() {
+            out.insert(
+                s.subscription_id.to_ascii_lowercase(),
+                (
+                    s.subscription_policies.and_then(|p| p.quota_id),
+                    s.tags.unwrap_or(Value::Object(Default::default())),
+                ),
+            );
         }
-    };
-
-    Ok((
-        s.subscription_policies.and_then(|p| p.quota_id),
-        s.tags.unwrap_or(Value::Object(Default::default())),
-    ))
+        match page.next_link {
+            Some(next) if !next.is_empty() => uri = next,
+            _ => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Well-known offer / quota suggestions for exclusion rules.

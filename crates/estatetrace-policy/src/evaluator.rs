@@ -1,10 +1,21 @@
 use crate::pack::Control;
 use chrono::Utc;
-use estatetrace_core::{EvalOutcome, Evaluation, ResourceId, ResourceObservation, Severity};
+use estatetrace_core::{
+    classify_resource, ClassificationRule, EnvironmentClass, EvalOutcome, Evaluation, ResourceId,
+    ResourceObservation, Severity,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
 pub fn evaluate_control(control: &Control, obs: &ResourceObservation) -> Evaluation {
+    evaluate_control_with_env(control, obs, None)
+}
+
+pub fn evaluate_control_with_env(
+    control: &Control,
+    obs: &ResourceObservation,
+    environment: Option<&EnvironmentClass>,
+) -> Evaluation {
     let resource_view = serde_json::json!({
         "tags": obs.tags,
         "properties": obs.properties,
@@ -14,8 +25,12 @@ pub fn evaluate_control(control: &Control, obs: &ResourceObservation) -> Evaluat
         "name": obs.name,
     });
     let outcome = if control.manual {
-        EvalOutcome::Unknown
-    } else if !applies(control, obs) {
+        if !applies(control, obs, environment) {
+            EvalOutcome::Inapplicable
+        } else {
+            EvalOutcome::Unknown
+        }
+    } else if !applies(control, obs, environment) {
         EvalOutcome::Inapplicable
     } else {
         evaluate_control_on_value(control, &resource_view)
@@ -35,6 +50,7 @@ pub fn evaluate_control(control: &Control, obs: &ResourceObservation) -> Evaluat
             "observed": field_value(&resource_view, &control.check.field),
             "manual": control.manual,
             "grace_period_hours": control.grace_period_hours,
+            "environment": environment.map(|e| e.as_str()),
         }),
         evaluated_at: Utc::now(),
     }
@@ -44,22 +60,24 @@ pub fn evaluate_control_on_value(control: &Control, resource: &Value) -> EvalOut
     if control.manual {
         return EvalOutcome::Unknown;
     }
-    let observed = field_value(resource, &control.check.field);
+    let lookup = field_lookup(resource, &control.check.field);
     match control.check.operator.as_str() {
-        "exists" => match observed {
-            None => EvalOutcome::Fail,
-            Some(Value::Null) => EvalOutcome::Fail,
-            Some(_) => EvalOutcome::Pass,
+        "exists" => match lookup {
+            FieldLookup::UnreadableParent => EvalOutcome::Unknown,
+            FieldLookup::MissingKey => EvalOutcome::Fail,
+            FieldLookup::Found(Value::Null) => EvalOutcome::Fail,
+            FieldLookup::Found(_) => EvalOutcome::Pass,
         },
-        "nonempty" => match observed {
-            None => EvalOutcome::Unknown,
-            Some(Value::Null) => EvalOutcome::Fail,
-            Some(Value::String(s)) if s.trim().is_empty() => EvalOutcome::Fail,
-            Some(Value::String(_)) => EvalOutcome::Pass,
-            Some(Value::Array(a)) if a.is_empty() => EvalOutcome::Fail,
-            Some(_) => EvalOutcome::Pass,
+        "nonempty" => match lookup {
+            FieldLookup::UnreadableParent => EvalOutcome::Unknown,
+            FieldLookup::MissingKey => EvalOutcome::Fail,
+            FieldLookup::Found(Value::Null) => EvalOutcome::Fail,
+            FieldLookup::Found(Value::String(s)) if s.trim().is_empty() => EvalOutcome::Fail,
+            FieldLookup::Found(Value::String(_)) => EvalOutcome::Pass,
+            FieldLookup::Found(Value::Array(a)) if a.is_empty() => EvalOutcome::Fail,
+            FieldLookup::Found(_) => EvalOutcome::Pass,
         },
-        "equals" => match (observed, control.check.value.as_ref()) {
+        "equals" => match (lookup.value(), control.check.value.as_ref()) {
             (None, _) => EvalOutcome::Unknown,
             (Some(obs), Some(expected)) => {
                 if values_equal(obs, expected) {
@@ -70,7 +88,7 @@ pub fn evaluate_control_on_value(control: &Control, resource: &Value) -> EvalOut
             }
             _ => EvalOutcome::Unknown,
         },
-        "not_equals" => match (observed, control.check.value.as_ref()) {
+        "not_equals" => match (lookup.value(), control.check.value.as_ref()) {
             (None, _) => EvalOutcome::Unknown,
             (Some(obs), Some(expected)) => {
                 if values_equal(obs, expected) {
@@ -81,7 +99,7 @@ pub fn evaluate_control_on_value(control: &Control, resource: &Value) -> EvalOut
             }
             _ => EvalOutcome::Unknown,
         },
-        "in" => match (observed, control.check.value.as_ref()) {
+        "in" => match (lookup.value(), control.check.value.as_ref()) {
             (None, _) => EvalOutcome::Unknown,
             (Some(obs), Some(Value::Array(arr))) => {
                 if arr.iter().any(|v| values_equal(obs, v)) {
@@ -92,7 +110,7 @@ pub fn evaluate_control_on_value(control: &Control, resource: &Value) -> EvalOut
             }
             _ => EvalOutcome::Unknown,
         },
-        "not_in" => match (observed, control.check.value.as_ref()) {
+        "not_in" => match (lookup.value(), control.check.value.as_ref()) {
             (None, _) => EvalOutcome::Unknown,
             (Some(obs), Some(Value::Array(arr))) => {
                 if arr.iter().any(|v| values_equal(obs, v)) {
@@ -107,41 +125,97 @@ pub fn evaluate_control_on_value(control: &Control, resource: &Value) -> EvalOut
     }
 }
 
-fn applies(control: &Control, obs: &ResourceObservation) -> bool {
-    let env = control
+fn applies(
+    control: &Control,
+    obs: &ResourceObservation,
+    environment: Option<&EnvironmentClass>,
+) -> bool {
+    if let Some(req_env) = control
         .applies_to
         .get("environment")
-        .and_then(|v| v.as_str());
-    if let Some(env) = env {
-        if env.eq_ignore_ascii_case("prod") {
-            // Applicability is refined by classification at inbox layer; evaluator still runs.
-            let _ = obs;
+        .and_then(|v| v.as_str())
+    {
+        if let Some(env) = environment {
+            if !env.as_str().eq_ignore_ascii_case(req_env) {
+                return false;
+            }
+        }
+    }
+    if let Some(rt) = control.applies_to.get("resource_type").and_then(|v| v.as_str()) {
+        if !obs.resource_type.eq_ignore_ascii_case(rt) {
+            return false;
+        }
+    }
+    if let Some(types) = control.applies_to.get("resource_types").and_then(|v| v.as_array()) {
+        let matched = types
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|t| obs.resource_type.eq_ignore_ascii_case(t));
+        if !matched {
+            return false;
         }
     }
     if let Some(cap) = control.applies_to.get("capability").and_then(|v| v.as_str()) {
         if cap == "supports_tags" {
-            // Most ARM resources support tags; treat missing tags object as readable empty.
-            return true;
+            // Subscriptions and role assignments do not support ARM resource tags directly.
+            let lower = obs.resource_type.to_ascii_lowercase();
+            if lower.starts_with("microsoft.authorization/") {
+                return false;
+            }
         }
     }
     true
 }
 
-pub fn field_value<'a>(resource: &'a Value, path: &str) -> Option<&'a Value> {
+#[derive(Debug, Clone, Copy)]
+enum FieldLookup<'a> {
+    Found(&'a Value),
+    /// Parent object exists and is readable, but the leaf key is absent (e.g. `tags: {}` for `tags.CostCenter`).
+    MissingKey,
+    /// A parent container along the path is missing or not an object (e.g. `{}` for `tags.CostCenter`).
+    UnreadableParent,
+}
+
+impl<'a> FieldLookup<'a> {
+    fn value(self) -> Option<&'a Value> {
+        match self {
+            FieldLookup::Found(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+fn field_lookup<'a>(resource: &'a Value, path: &str) -> FieldLookup<'a> {
+    let parts: Vec<&str> = path.split('.').collect();
     let mut cur = resource;
-    for part in path.split('.') {
+    for (idx, part) in parts.iter().enumerate() {
+        let is_last = idx + 1 == parts.len();
         match cur {
             Value::Object(map) => {
-                cur = map.get(part).or_else(|| {
+                let next = map.get(*part).or_else(|| {
                     map.iter()
                         .find(|(k, _)| k.eq_ignore_ascii_case(part))
                         .map(|(_, v)| v)
-                })?;
+                });
+                match next {
+                    Some(v) => cur = v,
+                    None => {
+                        return if is_last {
+                            FieldLookup::MissingKey
+                        } else {
+                            FieldLookup::UnreadableParent
+                        };
+                    }
+                }
             }
-            _ => return None,
+            _ => return FieldLookup::UnreadableParent,
         }
     }
-    Some(cur)
+    FieldLookup::Found(cur)
+}
+
+pub fn field_value<'a>(resource: &'a Value, path: &str) -> Option<&'a Value> {
+    field_lookup(resource, path).value()
 }
 
 fn values_equal(a: &Value, b: &Value) -> bool {
@@ -156,10 +230,24 @@ pub fn evaluate_pack_on_resources(
     pack_revision: &str,
     resources: &[ResourceObservation],
 ) -> Vec<Evaluation> {
+    evaluate_pack_on_resources_with_rules(controls, pack_revision, resources, &[])
+}
+
+pub fn evaluate_pack_on_resources_with_rules(
+    controls: &[Control],
+    pack_revision: &str,
+    resources: &[ResourceObservation],
+    classification_rules: &[ClassificationRule],
+) -> Vec<Evaluation> {
     let mut out = Vec::new();
     for obs in resources {
+        let env = if classification_rules.is_empty() {
+            None
+        } else {
+            Some(classify_resource(obs, classification_rules).environment)
+        };
         for control in controls {
-            let mut ev = evaluate_control(control, obs);
+            let mut ev = evaluate_control_with_env(control, obs, env.as_ref());
             // Ensure evaluation records the pack revision under review.
             ev.control_revision = pack_revision.to_string();
             // Keep clause revision in evidence as well.

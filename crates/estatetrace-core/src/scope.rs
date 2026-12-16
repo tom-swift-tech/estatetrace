@@ -62,7 +62,10 @@ pub struct ExclusionFilter {
 
 impl ExclusionFilter {
     pub fn matches(&self, sub: &SubscriptionInfo) -> bool {
+        let mut has_criterion = false;
+
         if let Some(ref needle) = self.name_contains {
+            has_criterion = true;
             if !sub
                 .name
                 .to_ascii_lowercase()
@@ -72,28 +75,44 @@ impl ExclusionFilter {
             }
         }
         if let Some(ref q) = self.quota_id {
+            has_criterion = true;
             match &sub.quota_id {
                 Some(sq) if sq.eq_ignore_ascii_case(q) => {}
                 _ => return false,
             }
         }
-        if let (Some(k), Some(v)) = (&self.tag_key, &self.tag_value) {
-            let ok = sub
-                .tags
-                .as_object()
-                .and_then(|o| o.get(k))
-                .and_then(|x| x.as_str())
-                .map(|sv| sv.eq_ignore_ascii_case(v))
-                .unwrap_or(false);
+        if let Some(ref k) = self.tag_key {
+            has_criterion = true;
+            let ok = match &self.tag_value {
+                Some(v) => sub
+                    .tags
+                    .as_object()
+                    .and_then(|o| o.get(k))
+                    .and_then(|x| x.as_str())
+                    .map(|sv| sv.eq_ignore_ascii_case(v))
+                    .unwrap_or(false),
+                None => sub
+                    .tags
+                    .as_object()
+                    .map(|o| o.contains_key(k))
+                    .unwrap_or(false),
+            };
             if !ok {
                 return false;
             }
         }
-        if self.name_contains.is_none()
-            && self.quota_id.is_none()
-            && self.tag_key.is_none()
-            && self.offer_mapping.is_none()
-        {
+        // Only treat offer_mapping as a standalone criterion when no explicit name/quota/tag filter is set.
+        if !has_criterion {
+            if let Some(ref offer) = self.offer_mapping {
+                let needle = offer.to_ascii_lowercase();
+                let name_hit = sub.name.to_ascii_lowercase().contains(&needle);
+                let quota_hit = sub
+                    .quota_id
+                    .as_deref()
+                    .map(|q| q.to_ascii_lowercase().contains(&needle))
+                    .unwrap_or(false);
+                return name_hit || quota_hit;
+            }
             return false;
         }
         true

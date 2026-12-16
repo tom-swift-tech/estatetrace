@@ -250,18 +250,38 @@ pub async fn set_tenant_default(pool: &SqlitePool, d: &TenantDefault) -> Result<
     Ok(())
 }
 
+pub async fn list_tenant_defaults(pool: &SqlitePool) -> Result<std::collections::HashMap<String, TenantDefault>> {
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT tenant_id, auto_track_new FROM tenant_defaults")
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(tid, auto)| {
+            (
+                tid.clone(),
+                TenantDefault {
+                    tenant_id: TenantId::new(tid),
+                    auto_track_new: auto != 0,
+                },
+            )
+        })
+        .collect())
+}
+
 pub async fn resolve_effective_scope(pool: &SqlitePool) -> Result<Vec<EffectiveScopeRow>> {
     let subs = list_subscriptions(pool).await?;
     let explicit = active_explicit_decisions(pool).await?;
     let rules = list_exclusion_rules(pool).await?;
+    let defaults = list_tenant_defaults(pool).await?;
     let mut out = Vec::with_capacity(subs.len());
     for sub in subs {
         let ex = explicit
             .iter()
             .find(|d| d.subscription_id.as_ref() == Some(&sub.id));
-        let td = get_tenant_default(pool, sub.tenant_id.as_str()).await?;
+        let td = defaults.get(sub.tenant_id.as_str());
         let (decision, source, reason, rule_id) =
-            resolve_subscription_decision(&sub, ex, &rules, td.as_ref());
+            resolve_subscription_decision(&sub, ex, &rules, td);
         out.push(EffectiveScopeRow {
             subscription: sub,
             decision,
@@ -383,7 +403,26 @@ pub async fn get_checkpoint(
     Ok(row.and_then(|r| r.0))
 }
 
+pub async fn get_last_success(
+    pool: &SqlitePool,
+    source: &str,
+    subscription_id: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT last_success FROM source_coverage WHERE source = ? AND subscription_id = ?",
+    )
+    .bind(source)
+    .bind(subscription_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row
+        .and_then(|r| r.0)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc)))
+}
+
 pub async fn insert_observation(pool: &SqlitePool, obs: &ResourceObservation) -> Result<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO resource_observations(
             id, provider, resource_id, tenant_id, subscription_id, resource_type, name,
@@ -406,7 +445,7 @@ pub async fn insert_observation(pool: &SqlitePool, obs: &ResourceObservation) ->
     .bind(obs.observation_time.to_rfc3339())
     .bind(obs.evidence_available as i64)
     .bind(obs.lifecycle_epoch)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -422,8 +461,9 @@ pub async fn insert_observation(pool: &SqlitePool, obs: &ResourceObservation) ->
     .bind(&obs.id)
     .bind(obs.subscription_id.as_str())
     .bind(obs.observation_time.to_rfc3339())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -913,6 +953,112 @@ pub async fn insert_evaluation(pool: &SqlitePool, ev: &Evaluation) -> Result<()>
     Ok(())
 }
 
+pub async fn list_evaluations_for_resource(
+    pool: &SqlitePool,
+    resource_id: &str,
+) -> Result<Vec<Evaluation>> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+    >(
+        "SELECT id, observation_id, resource_id, control_id, control_revision, outcome, severity, evidence_json, evaluated_at
+         FROM evaluations WHERE resource_id = ? ORDER BY evaluated_at DESC",
+    )
+    .bind(resource_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, oid, rid, cid, crev, outcome, sev, evidence, at)| Evaluation {
+                id,
+                observation_id: oid,
+                resource_id: ResourceId::new(rid),
+                control_id: cid,
+                control_revision: crev,
+                outcome: EvalOutcome::parse(&outcome).unwrap_or(EvalOutcome::Unknown),
+                severity: Severity::parse(&sev).unwrap_or(Severity::Medium),
+                evidence: serde_json::from_str(&evidence).unwrap_or(Value::Null),
+                evaluated_at: DateTime::parse_from_rfc3339(&at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            },
+        )
+        .collect())
+}
+
+/// Return the latest evaluation per (resource_id, control_id) for currently tracked resources.
+pub async fn list_latest_evaluations(pool: &SqlitePool) -> Result<Vec<(String, Evaluation)>> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+    >(
+        "SELECT l.subscription_id, e.id, e.observation_id, e.resource_id, e.control_id,
+                e.control_revision, e.outcome, e.severity, e.evidence_json, e.evaluated_at
+         FROM latest_resources l
+         JOIN evaluations e ON e.observation_id = l.observation_id
+         ORDER BY e.evaluated_at DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (sub_id, id, oid, rid, cid, crev, outcome, sev, evidence, at) in rows {
+        if !seen.insert((rid.clone(), cid.clone())) {
+            continue;
+        }
+        out.push((
+            sub_id,
+            Evaluation {
+                id,
+                observation_id: oid,
+                resource_id: ResourceId::new(rid),
+                control_id: cid,
+                control_revision: crev,
+                outcome: EvalOutcome::parse(&outcome).unwrap_or(EvalOutcome::Unknown),
+                severity: Severity::parse(&sev).unwrap_or(Severity::Medium),
+                evidence: serde_json::from_str(&evidence).unwrap_or(Value::Null),
+                evaluated_at: DateTime::parse_from_rfc3339(&at)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            },
+        ));
+    }
+    Ok(out)
+}
+
+pub async fn count_active_exceptions(pool: &SqlitePool) -> Result<i64> {
+    let now = Utc::now().to_rfc3339();
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM exceptions WHERE expires_at IS NULL OR expires_at > ?",
+    )
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
+}
+
 pub async fn list_evaluations(pool: &SqlitePool, limit: i64) -> Result<Vec<Evaluation>> {
     let rows = sqlx::query_as::<
         _,
@@ -1222,10 +1368,11 @@ pub async fn replace_queue_cache(
     refresh_instant: &str,
     records: &[(String, Value)],
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM sn_queue_cache WHERE queue_name = ? AND instance_url = ?")
         .bind(queue_name)
         .bind(instance_url)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     for (record_id, payload) in records {
         sqlx::query(
@@ -1237,9 +1384,10 @@ pub async fn replace_queue_cache(
         .bind(instance_url)
         .bind(payload.to_string())
         .bind(refresh_instant)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 

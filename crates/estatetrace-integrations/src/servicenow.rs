@@ -90,7 +90,10 @@ pub struct ServiceNowClient {
 impl ServiceNowClient {
     pub fn connect(config: ServiceNowConfig, password: String) -> Self {
         Self {
-            client: Client::new(),
+            client: Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .expect("http client"),
             config,
             password,
         }
@@ -128,11 +131,11 @@ impl ServiceNowClient {
     }
 
     async fn get_json(&self, path: &str) -> Result<Value> {
-        let url = format!(
-            "{}{}",
-            self.config.instance_url.trim_end_matches('/'),
-            path
-        );
+        let base = self.config.instance_url.trim_end_matches('/');
+        if !base.starts_with("https://") {
+            return Err(anyhow!("ServiceNow instance_url must use https://"));
+        }
+        let url = format!("{base}{path}");
         let auth = base64::engine::general_purpose::STANDARD
             .encode(format!("{}:{}", self.config.username, self.password));
         let resp = self
@@ -151,6 +154,30 @@ impl ServiceNowClient {
             return Err(anyhow!("ServiceNow HTTP {status}: {text}"));
         }
         Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn get_paginated(&self, table: &str, query: &str, max_pages: usize) -> Result<Vec<Value>> {
+        const PAGE_SIZE: usize = 200;
+        let mut all = Vec::new();
+        for page in 0..max_pages {
+            let offset = page * PAGE_SIZE;
+            let path = format!(
+                "/api/now/table/{table}?sysparm_query={}&sysparm_limit={PAGE_SIZE}&sysparm_offset={offset}",
+                urlencoding_lite(query)
+            );
+            let data = self.get_json(&path).await?;
+            let batch = data
+                .get("result")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let count = batch.len();
+            all.extend(batch);
+            if count < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn lookup_changes_for_ci(&self, ci_sys_id: &str) -> Result<Vec<SnTicket>> {
@@ -213,15 +240,10 @@ impl ServiceNowClient {
             fmt_snow(start),
             fmt_snow(now)
         );
-        // Also try common field names via OR in a second query if needed — use work_end as primary.
-        let path = format!(
-            "/api/now/table/change_request?sysparm_query={}&sysparm_limit=200",
-            urlencoding_lite(&query)
-        );
-        let data = self.get_json(&path).await?;
+        let rows = self.get_paginated("change_request", &query, 10).await?;
         let mut tickets = parse_tickets(
             &self.config.instance_url,
-            data.get("result").unwrap_or(&Value::Null),
+            &Value::Array(rows),
             "change",
         );
         tickets.retain(|t| {
@@ -240,14 +262,10 @@ impl ServiceNowClient {
             fmt_snow(day_start),
             fmt_snow(day_end)
         );
-        let path = format!(
-            "/api/now/table/change_request?sysparm_query={}&sysparm_limit=200",
-            urlencoding_lite(&query)
-        );
-        let data = self.get_json(&path).await?;
+        let rows = self.get_paginated("change_request", &query, 10).await?;
         let mut tickets = parse_tickets(
             &self.config.instance_url,
-            data.get("result").unwrap_or(&Value::Null),
+            &Value::Array(rows),
             "change",
         );
         tickets.retain(|t| {
@@ -266,20 +284,16 @@ impl ServiceNowClient {
     }
 
     async fn fetch_high_priority_incidents(&self) -> Result<Vec<SnTicket>> {
-        let pri = self
-            .config
-            .high_priorities
-            .iter()
-            .map(|p| format!("priority={p}"))
-            .collect::<Vec<_>>()
-            .join("^OR");
-        let path = format!(
-            "/api/now/table/incident?sysparm_query=active=true^({pri})&sysparm_limit=200"
-        );
-        let data = self.get_json(&path).await?;
+        let pri_list = self.config.high_priorities.join(",");
+        let query = if pri_list.is_empty() {
+            "active=true".to_string()
+        } else {
+            format!("active=true^priorityIN{pri_list}")
+        };
+        let rows = self.get_paginated("incident", &query, 10).await?;
         let mut tickets = parse_tickets(
             &self.config.instance_url,
-            data.get("result").unwrap_or(&Value::Null),
+            &Value::Array(rows),
             "incident",
         );
         tickets.retain(|t| {
@@ -378,18 +392,9 @@ impl ServiceNowClient {
         let anchor = anchor.unwrap();
         let lookback_start = anchor - Duration::hours(lookback_hours);
 
-        let query = format!(
-            "work_end>={}^work_end<{}^ORwork_start<={}",
-            fmt_snow(lookback_start),
-            fmt_snow(anchor),
-            fmt_snow(anchor)
-        );
-        let path = format!(
-            "/api/now/table/change_request?sysparm_query={}&sysparm_limit=200",
-            urlencoding_lite(&query)
-        );
+        let query = build_changes_before_query(incident, lookback_start, anchor);
 
-        let data = match self.get_json(&path).await {
+        let mut rows = match self.get_paginated("change_request", &query, 10).await {
             Ok(d) => d,
             Err(e) => {
                 warn!("incident change lookup failed: {e}");
@@ -404,11 +409,54 @@ impl ServiceNowClient {
             }
         };
 
-        let tickets = self.filter_scope(parse_tickets(
+        // Query affected-items table (task_ci) so affected CIs participate in same_resource matching
+        // and partial coverage is surfaced when denied (INT-04 / AC-10).
+        let mut coverage_status = "complete".to_string();
+        let mut affected_change_ids: HashSet<String> = HashSet::new();
+        if let Some(ref ci) = incident.configuration_item {
+            if !ci.is_empty() {
+                let affected_q = format!("ci_item={ci}");
+                match self.get_paginated("task_ci", &affected_q, 5).await {
+                    Ok(task_ci_rows) => {
+                        affected_change_ids = extract_task_ci_ids(&task_ci_rows);
+                        if !affected_change_ids.is_empty() {
+                            let existing_ids: HashSet<String> = rows
+                                .iter()
+                                .filter_map(|r| {
+                                    r.get("sys_id").and_then(|v| v.as_str()).map(String::from)
+                                })
+                                .collect();
+                            let missing: Vec<String> = affected_change_ids
+                                .iter()
+                                .filter(|id| !existing_ids.contains(*id))
+                                .cloned()
+                                .collect();
+                            for chunk in missing.chunks(50) {
+                                let id_query = format!("sys_idIN{}", chunk.join(","));
+                                match self.get_paginated("change_request", &id_query, 2).await {
+                                    Ok(extra) => rows.extend(extra),
+                                    Err(e) => {
+                                        warn!("affected-item change_request fetch failed: {e}");
+                                        coverage_status =
+                                            "partial_affected_items_unavailable".to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("affected-item (task_ci) lookup denied or unavailable: {e}");
+                        coverage_status = "partial_affected_items_unavailable".to_string();
+                    }
+                }
+            }
+        }
+
+        let tickets = self.filter_scope(dedupe_tickets(parse_tickets(
             &self.config.instance_url,
-            data.get("result").unwrap_or(&Value::Null),
+            &Value::Array(rows),
             "change",
-        ));
+        )));
 
         let mut completed: Vec<IncidentChangeMatch> = Vec::new();
         let mut overlapping: Vec<IncidentChangeMatch> = Vec::new();
@@ -421,7 +469,7 @@ impl ServiceNowClient {
             }
 
             let mut reasons = Vec::new();
-            if same_resource(incident, &chg) {
+            if same_resource(incident, &chg) || affected_change_ids.contains(&chg.sys_id) {
                 reasons.push("same_resource".into());
             }
             if same_service(incident, &chg) {
@@ -504,7 +552,7 @@ impl ServiceNowClient {
             "lookback_hours": lookback_hours,
             "completed": completed,
             "implementing_at_start": overlapping,
-            "coverage": "complete",
+            "coverage": coverage_status,
             "message": if completed.is_empty() && overlapping.is_empty() {
                 "No matching changes"
             } else {
@@ -512,6 +560,53 @@ impl ServiceNowClient {
             }
         }))
     }
+}
+
+fn build_changes_before_query(
+    incident: &SnTicket,
+    lookback_start: DateTime<Utc>,
+    anchor: DateTime<Utc>,
+) -> String {
+    let mut scope_clauses = Vec::new();
+    if let Some(ref ci) = incident.configuration_item {
+        if !ci.is_empty() {
+            scope_clauses.push(format!("cmdb_ci={ci}"));
+        }
+    }
+    if let Some(ref svc) = incident.service {
+        if !svc.is_empty() {
+            scope_clauses.push(format!("business_service={svc}"));
+        }
+    }
+    let prefix = if scope_clauses.is_empty() {
+        String::new()
+    } else {
+        format!("{}^", scope_clauses.join("^OR"))
+    };
+    let start_s = fmt_snow(lookback_start);
+    let anchor_s = fmt_snow(anchor);
+    // Repeat scope clauses on every ^NQ branch because ^NQ splits top-level OR queries in ServiceNow.
+    format!(
+        "{prefix}work_end>={start_s}^work_end<{anchor_s}^NQ{prefix}work_start<{anchor_s}^work_end>={anchor_s}^NQ{prefix}work_start<{anchor_s}^work_endISEMPTY"
+    )
+}
+
+fn extract_task_ci_ids(rows: &[Value]) -> HashSet<String> {
+    rows.iter()
+        .filter_map(|row| {
+            let task = row.get("task")?;
+            let id = match task {
+                Value::Object(m) => m.get("value").and_then(|v| v.as_str()),
+                Value::String(s) => Some(s.as_str()),
+                _ => None,
+            }?;
+            if id.is_empty() {
+                None
+            } else {
+                Some(id.to_string())
+            }
+        })
+        .collect()
 }
 
 fn same_resource(inc: &SnTicket, chg: &SnTicket) -> bool {
@@ -667,14 +762,15 @@ pub fn local_day_bounds(now: DateTime<Utc>, tz_name: &str) -> (DateTime<Utc>, Da
     if let Ok(tz) = tz_name.parse::<Tz>() {
         let local = now.with_timezone(&tz);
         let day = local.date_naive();
+        let next_day = day.succ_opt().unwrap_or(day);
         let start = tz
             .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
-            .single()
+            .earliest()
             .map(|d| d.with_timezone(&Utc));
         let end = tz
-            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
-            .single()
-            .map(|d| (d + Duration::days(1)).with_timezone(&Utc));
+            .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .map(|d| d.with_timezone(&Utc));
         if let (Some(s), Some(e)) = (start, end) {
             return (s, e);
         }
@@ -686,15 +782,18 @@ pub fn local_day_bounds(now: DateTime<Utc>, tz_name: &str) -> (DateTime<Utc>, Da
 }
 
 fn urlencoding_lite(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' => c.to_string(),
-            ' ' => "%20".into(),
-            '=' => "%3D".into(),
-            '^' => "%5E".into(),
-            _ => format!("%{:02X}", c as u8),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
 }
 
 /// Pure queue membership helpers for AC-09 clock-frozen tests.
@@ -743,11 +842,20 @@ mod tests {
 
     #[test]
     fn ac09_dst_midnight_bounds() {
-        // US Central DST spring forward 2026-03-08
+        // US Central DST spring forward 2026-03-08 (23-hour day: CST UTC-6 -> CDT UTC-5)
         let refresh = Utc.with_ymd_and_hms(2026, 3, 8, 18, 0, 0).unwrap();
         let (start, end) = local_day_bounds(refresh, "America/Chicago");
-        assert_eq!(start.hour(), 6); // CST midnight = 06:00 UTC
-        assert!(end > start);
+        assert_eq!(start.hour(), 6); // 2026-03-08 00:00 CST = 06:00 UTC
+        assert_eq!(end.hour(), 5); // 2026-03-09 00:00 CDT = 05:00 UTC
+        assert_eq!((end - start).num_hours(), 23);
+
+        // US Central DST fall back 2026-11-01 (25-hour day: CDT UTC-5 -> CST UTC-6)
+        let fall = Utc.with_ymd_and_hms(2026, 11, 1, 18, 0, 0).unwrap();
+        let (f_start, f_end) = local_day_bounds(fall, "America/Chicago");
+        assert_eq!(f_start.hour(), 5); // 2026-11-01 00:00 CDT = 05:00 UTC
+        assert_eq!(f_end.hour(), 6); // 2026-11-02 00:00 CST = 06:00 UTC
+        assert_eq!((f_end - f_start).num_hours(), 25);
+
         let planned = start + Duration::hours(1);
         assert!(is_scheduled_today(Some(planned), "scheduled", refresh, "America/Chicago"));
         assert!(!is_scheduled_today(
@@ -756,5 +864,57 @@ mod tests {
             refresh,
             "America/Chicago"
         ));
+        assert!(!is_scheduled_today(
+            Some(end),
+            "scheduled",
+            refresh,
+            "America/Chicago"
+        ));
+    }
+
+    #[test]
+    fn ac10_nq_query_repeats_scope_on_all_branches() {
+        let anchor = Utc.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap();
+        let lookback_start = anchor - Duration::hours(48);
+        let inc = SnTicket {
+            sys_id: "inc-1".into(),
+            number: "INC0001".into(),
+            short_description: "Outage".into(),
+            state: "In Progress".into(),
+            priority: Some("1".into()),
+            assignment_group: None,
+            service: Some("payments".into()),
+            configuration_item: Some("ci-123".into()),
+            planned_start: None,
+            planned_end: None,
+            actual_start: None,
+            actual_end: None,
+            opened_at: Some(anchor),
+            impact_start: Some(anchor),
+            link: String::new(),
+            implementation_outcome: None,
+        };
+        let q = build_changes_before_query(&inc, lookback_start, anchor);
+        let branches: Vec<&str> = q.split("^NQ").collect();
+        assert_eq!(branches.len(), 3);
+        for branch in branches {
+            assert!(
+                branch.starts_with("cmdb_ci=ci-123^ORbusiness_service=payments^"),
+                "branch missing scope prefix: {branch}"
+            );
+        }
+    }
+
+    #[test]
+    fn ac10_extract_task_ci_ids_handles_object_and_string() {
+        let rows = vec![
+            json!({ "task": { "value": "chg-1", "display_value": "CHG0001" } }),
+            json!({ "task": "chg-2" }),
+            json!({ "task": "" }),
+        ];
+        let ids = extract_task_ci_ids(&rows);
+        assert!(ids.contains("chg-1"));
+        assert!(ids.contains("chg-2"));
+        assert_eq!(ids.len(), 2);
     }
 }

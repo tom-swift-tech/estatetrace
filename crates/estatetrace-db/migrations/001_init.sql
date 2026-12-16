@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS classification_rules (
 );
 
 CREATE TABLE IF NOT EXISTS policy_packs (
-    id TEXT PRIMARY KEY NOT NULL,
+    id TEXT NOT NULL,
     name TEXT NOT NULL,
     revision TEXT NOT NULL,
     owner TEXT,
@@ -138,7 +138,7 @@ CREATE TABLE IF NOT EXISTS policy_packs (
     reviewed_by TEXT,
     content_json TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    UNIQUE(id, revision)
+    PRIMARY KEY (id, revision)
 );
 
 CREATE TABLE IF NOT EXISTS evaluations (

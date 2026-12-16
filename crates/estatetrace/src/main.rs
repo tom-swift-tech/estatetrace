@@ -2,6 +2,7 @@ mod api;
 mod backup;
 mod profile;
 mod scan;
+mod scheduler;
 mod state;
 mod static_files;
 mod theme;
@@ -56,9 +57,16 @@ async fn main() -> Result<()> {
         open: true,
     }) {
         Commands::Serve { bind, open } => {
-            let state = AppState::bootstrap().await?;
-            let app = api::router(state.clone());
             let addr: SocketAddr = bind.parse()?;
+            if !addr.ip().is_loopback() {
+                anyhow::bail!(
+                    "EstateTrace local MVP must bind to loopback only (127.0.0.1 or ::1); got {addr}"
+                );
+            }
+            let mut state = AppState::bootstrap().await?;
+            state.bind_port = Some(addr.port());
+            scheduler::start(state.clone());
+            let app = api::router(state.clone());
             tracing::info!("EstateTrace listening on http://{addr}");
             if open {
                 let url = format!("http://{addr}/");
@@ -72,14 +80,14 @@ async fn main() -> Result<()> {
             scan::run_scan(&state).await?;
         }
         Commands::Backup { out } => {
-            let profile = profile::profile_dir()?;
+            let state = AppState::bootstrap().await?;
             let dest = out.unwrap_or_else(|| {
-                profile.join(format!(
+                state.profile.join(format!(
                     "backups/estatetrace-backup-{}.zip",
                     chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
                 ))
             });
-            backup::create_backup(&profile, &dest)?;
+            backup::create_backup_with_pool(&state.pool, &state.profile, &dest).await?;
             println!("backup written to {}", dest.display());
         }
         Commands::Restore { archive, profile } => {

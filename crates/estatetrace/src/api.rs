@@ -69,15 +69,16 @@ pub fn router(state: AppState) -> Router {
         .route("/evidence/export", post(evidence_export))
         .with_state(state.clone());
 
+    let bind_port = state.bind_port;
     Router::new()
         .nest("/api", api)
         .fallback(static_handler)
         .layer(
             CorsLayer::new()
-                .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+                .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
                     origin
                         .to_str()
-                        .map(is_loopback_origin)
+                        .map(|o| is_loopback_origin_for_port(o, bind_port))
                         .unwrap_or(false)
                 }))
                 .allow_methods(Any)
@@ -97,20 +98,51 @@ fn require_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCo
     }
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost")
+fn is_loopback_origin_for_port(origin: &str, expected_port: Option<u16>) -> bool {
+    let Ok(uri) = origin.parse::<http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    if uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("") != ""
+        && uri.path_and_query().map(|pq| pq.as_str()) != Some("/")
+    {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    // Reject userinfo such as http://localhost@evil.example
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    if !matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    if let Some(port) = expected_port {
+        let origin_port = authority.port_u16().unwrap_or(80);
+        if origin_port != port {
+            return false;
+        }
+    }
+    true
 }
 
 fn origin_ok(headers: &HeaderMap) -> bool {
+    origin_ok_for_port(headers, None)
+}
+
+fn origin_ok_for_port(headers: &HeaderMap, expected_port: Option<u16>) -> bool {
     match headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
         None => true, // same-origin navigations / non-browser tools
-        Some(o) => is_loopback_origin(o),
+        Some(o) => is_loopback_origin_for_port(o, expected_port),
     }
 }
 
 fn require_mutation(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
     require_session(state, headers)?;
-    if !origin_ok(headers) {
+    if !origin_ok_for_port(headers, state.bind_port) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
@@ -333,19 +365,23 @@ async fn resource_timeline(
 ) -> Result<Json<Value>, StatusCode> {
     require_session(&state, &headers)?;
     let decoded = urlencoding_decode(&id);
+    let tracked = db::tracked_subscription_ids(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let obs = db::latest_observation(&state.pool, &decoded)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(ref o) = obs {
+        if !tracked.iter().any(|t| t == o.subscription_id.as_str()) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
     let changes = db::list_changes_for_resource(&state.pool, &decoded)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let evals = db::list_evaluations(&state.pool, 500)
+    let evals = db::list_evaluations_for_resource(&state.pool, &decoded)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let evals: Vec<_> = evals
-        .into_iter()
-        .filter(|e| e.resource_id.as_str() == decoded)
-        .collect();
     let tickets = db::list_ticket_relationships(&state.pool, &decoded)
         .await
         .unwrap_or_default();
@@ -366,9 +402,13 @@ async fn list_changes(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     require_session(&state, &headers)?;
-    let changes = db::list_recent_changes(&state.pool, 200)
+    let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut changes = db::list_recent_changes(&state.pool, 200)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    changes.retain(|c| tracked.iter().any(|t| t == c.subscription_id.as_str()));
     Ok(Json(json!({ "changes": changes })))
 }
 
@@ -405,9 +445,27 @@ async fn inbox(
     let rules = db::list_classification_rules(&state.pool)
         .await
         .unwrap_or_default();
-    let evals = db::list_evaluations(&state.pool, 1000)
+    let latest_obs: std::collections::HashMap<String, ResourceObservation> =
+        db::list_latest_resources(&state.pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| (o.resource_id.0.clone(), o))
+            .collect();
+    let evals = db::list_latest_evaluations(&state.pool)
         .await
         .unwrap_or_default();
+
+    let mut evals_by_resource: std::collections::HashMap<String, Vec<Evaluation>> =
+        std::collections::HashMap::new();
+    for (sub_id, ev) in evals {
+        if tracked.iter().any(|t| t == &sub_id) {
+            evals_by_resource
+                .entry(ev.resource_id.0.clone())
+                .or_default()
+                .push(ev);
+        }
+    }
 
     let mut rows = Vec::new();
     for ch in changes {
@@ -419,10 +477,7 @@ async fn inbox(
                 continue;
             }
         }
-        let obs = db::latest_observation(&state.pool, ch.resource_id.as_str())
-            .await
-            .ok()
-            .flatten();
+        let obs = latest_obs.get(ch.resource_id.as_str()).cloned();
         let class = obs
             .as_ref()
             .map(|o| classify_resource(o, &rules))
@@ -438,16 +493,21 @@ async fn inbox(
                 continue;
             }
         }
-        let related_eval = evals
+        let resource_evals = evals_by_resource
+            .get(ch.resource_id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let related_eval = resource_evals
             .iter()
-            .find(|e| e.resource_id == ch.resource_id)
+            .min_by_key(|e| match e.outcome {
+                EvalOutcome::Fail => 0,
+                EvalOutcome::Unknown => 1,
+                EvalOutcome::Pass => 2,
+                EvalOutcome::Inapplicable => 3,
+            })
             .cloned();
         if let Some(ref sev) = q.severity {
-            if related_eval
-                .as_ref()
-                .map(|e| e.severity.as_str() != sev)
-                .unwrap_or(true)
-            {
+            if !resource_evals.iter().any(|e| e.severity.as_str() == sev) {
                 continue;
             }
         }
@@ -455,6 +515,7 @@ async fn inbox(
             "change": ch,
             "classification": class,
             "evaluation": related_eval,
+            "evaluations": resource_evals,
             "resource": obs,
         }));
     }
@@ -495,14 +556,20 @@ async fn compliance_summary(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     require_session(&state, &headers)?;
-    let evals = db::list_evaluations(&state.pool, 5000)
+    let tracked = db::tracked_subscription_ids(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let evals = db::list_latest_evaluations(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut pass = 0;
     let mut fail = 0;
     let mut unknown = 0;
     let mut inapplicable = 0;
-    for e in &evals {
+    for (sub_id, e) in &evals {
+        if !tracked.iter().any(|t| t == sub_id) {
+            continue;
+        }
         match e.outcome {
             EvalOutcome::Pass => pass += 1,
             EvalOutcome::Fail => fail += 1,
@@ -510,15 +577,16 @@ async fn compliance_summary(
             EvalOutcome::Inapplicable => inapplicable += 1,
         }
     }
+    let exceptions = db::count_active_exceptions(&state.pool).await.unwrap_or(0);
     Ok(Json(json!({
         "passing": pass,
         "failing": fail,
         "unknown": unknown,
         "inapplicable": inapplicable,
-        "exceptions": 0,
+        "exceptions": exceptions,
         "pending_remediation": fail,
         "freshness": Utc::now(),
-        "scope": db::tracked_subscription_ids(&state.pool).await.unwrap_or_default(),
+        "scope": tracked,
     })))
 }
 
@@ -600,11 +668,13 @@ async fn import_pack(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Persist pack file privately
+    // Persist pack file privately using sanitized filename components.
+    let safe_id = sanitize_filename_part(&pack.id);
+    let safe_rev = sanitize_filename_part(&pack.revision);
     let path = state
         .profile
         .join("packs")
-        .join(format!("{}-{}.yaml", pack.id, pack.revision));
+        .join(format!("{safe_id}-{safe_rev}.yaml"));
     let _ = std::fs::write(&path, req.yaml.unwrap_or_else(|| serde_yaml::to_string(&pack).unwrap_or_default()));
 
     Ok(Json(json!({
@@ -688,15 +758,43 @@ async fn export_preview(
     let pack: PolicyPack =
         serde_json::from_value(pack_val.get("content").cloned().unwrap_or(Value::Null))
             .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let tracked = db::tracked_subscription_ids(&state.pool)
+        .await
+        .unwrap_or_default();
     let resources = db::list_latest_resources(&state.pool)
         .await
         .unwrap_or_default();
+    let target_lower = req.target_scope.to_ascii_lowercase();
     let matching: Vec<(String, String)> = resources
         .iter()
+        .filter(|r| tracked.iter().any(|t| t == r.subscription_id.as_str()))
+        .filter(|r| {
+            target_lower.is_empty()
+                || r.resource_id
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .starts_with(&target_lower)
+                || target_lower.contains(&r.subscription_id.as_str().to_ascii_lowercase())
+        })
         .map(|r| (r.resource_id.0.clone(), r.name.clone()))
         .collect();
-    let preview = suggest_and_preview(&pack, &req.control_id, &matching, &[], &req.target_scope)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let existing_assignments: Vec<Value> = db::list_exports(&state.pool)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            e.get("control_id").and_then(|v| v.as_str()) == Some(req.control_id.as_str())
+                && e.get("state").and_then(|v| v.as_str()) != Some("retired")
+        })
+        .collect();
+    let preview = suggest_and_preview(
+        &pack,
+        &req.control_id,
+        &matching,
+        &existing_assignments,
+        &req.target_scope,
+    )
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(Json(json!({
         "control_id": preview.control_id,
         "control_revision": preview.control_revision,
@@ -846,11 +944,24 @@ async fn get_theme(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     require_session(&state, &headers)?;
+    let themes_dir = state.profile.join("themes");
     let settings = state.settings.read().await.clone();
     let theme = if let Some(path) = settings.theme_path {
-        load_theme(std::path::Path::new(&path)).unwrap_or_else(|_| neutral_theme())
+        let candidate = std::path::Path::new(&path);
+        // Confine theme reads to the profile themes directory.
+        let allowed = candidate
+            .canonicalize()
+            .ok()
+            .zip(themes_dir.canonicalize().ok())
+            .map(|(c, d)| c.starts_with(&d))
+            .unwrap_or(false);
+        if allowed {
+            load_theme(candidate).unwrap_or_else(|_| neutral_theme())
+        } else {
+            neutral_theme()
+        }
     } else {
-        let default_path = state.profile.join("themes/company.yaml");
+        let default_path = themes_dir.join("company.yaml");
         if default_path.exists() {
             load_theme(&default_path).unwrap_or_else(|_| neutral_theme())
         } else {
@@ -871,10 +982,12 @@ async fn set_theme(
     Json(req): Json<ThemeReq>,
 ) -> Result<Json<Value>, StatusCode> {
     require_mutation(&state, &headers)?;
-    let path = state.profile.join("themes/company.yaml");
-    std::fs::write(&path, &req.yaml).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Parse and validate before persisting to disk.
     let theme: crate::theme::ThemeDoc =
         serde_yaml::from_str(&req.yaml).map_err(|_| StatusCode::BAD_REQUEST)?;
+    crate::theme::validate_theme(&theme).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let path = state.profile.join("themes/company.yaml");
+    std::fs::write(&path, &req.yaml).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     {
         let mut s = state.settings.write().await;
         s.theme_path = Some(path.display().to_string());
@@ -897,11 +1010,14 @@ async fn snow_test(
     Json(req): Json<SnowTestReq>,
 ) -> Result<Json<Value>, StatusCode> {
     require_mutation(&state, &headers)?;
-    ServiceNowClient::save_credentials(&req.config, &req.password)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let client = ServiceNowClient::connect(req.config.clone(), req.password);
+    if !req.config.instance_url.trim().starts_with("https://") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let client = ServiceNowClient::connect(req.config.clone(), req.password.clone());
     match client.test_access().await {
         Ok(detail) => {
+            ServiceNowClient::save_credentials(&req.config, &req.password)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             db::set_connector_status(&state.pool, "servicenow", true, Some(true), &detail)
                 .await
                 .ok();
@@ -915,7 +1031,7 @@ async fn snow_test(
             db::set_connector_status(
                 &state.pool,
                 "servicenow",
-                true,
+                false,
                 Some(false),
                 &json!({ "error": e.to_string() }),
             )
@@ -1187,11 +1303,14 @@ async fn chat_test(
     Json(req): Json<ChatTestReq>,
 ) -> Result<Json<Value>, StatusCode> {
     require_mutation(&state, &headers)?;
-    ChatClient::save_credentials(&req.config, &req.key)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let client = ChatClient::connect(req.config.clone(), req.key);
+    if !req.config.gateway_url.trim().starts_with("https://") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let client = ChatClient::connect(req.config.clone(), req.key.clone());
     match client.test_synthetic().await {
         Ok(detail) => {
+            ChatClient::save_credentials(&req.config, &req.key)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             db::set_connector_status(&state.pool, "chat", true, Some(true), &json!({ "tested": true }))
                 .await
                 .ok();
@@ -1205,7 +1324,7 @@ async fn chat_test(
             db::set_connector_status(
                 &state.pool,
                 "chat",
-                true,
+                false,
                 Some(false),
                 &json!({ "error": e.to_string() }),
             )
@@ -1267,6 +1386,7 @@ async fn chat_ask(
     let cfg: ChatConfig = serde_json::from_value(cfg_val).map_err(|_| StatusCode::BAD_REQUEST)?;
     let client = ChatClient::from_stored(cfg).map_err(|_| StatusCode::BAD_REQUEST)?;
 
+    const MAX_CHAT_RECORDS: usize = 200;
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .unwrap_or_default();
@@ -1276,8 +1396,22 @@ async fn chat_ask(
     let resources = db::list_latest_resources(&state.pool)
         .await
         .unwrap_or_default();
+    let evals = db::list_latest_evaluations(&state.pool)
+        .await
+        .unwrap_or_default();
+    let mut evals_by_resource: std::collections::HashMap<String, Vec<Evaluation>> =
+        std::collections::HashMap::new();
+    for (sub_id, ev) in evals {
+        if tracked.iter().any(|t| t == &sub_id) {
+            evals_by_resource
+                .entry(ev.resource_id.0.clone())
+                .or_default()
+                .push(ev);
+        }
+    }
     let mut gaps = Vec::new();
     let mut records = Vec::new();
+    let mut matched_total = 0usize;
     for r in resources {
         if !tracked.iter().any(|t| t == r.subscription_id.as_str()) {
             continue;
@@ -1288,20 +1422,42 @@ async fn chat_ask(
                 continue;
             }
         }
+        matched_total += 1;
+        if records.len() >= MAX_CHAT_RECORDS {
+            continue;
+        }
         let tickets = db::list_ticket_relationships(&state.pool, r.resource_id.as_str())
             .await
             .unwrap_or_default();
         if tickets.is_empty() {
             gaps.push(format!("no ticket link for {}", r.resource_id));
         }
+        let worst_eval = evals_by_resource
+            .get(r.resource_id.as_str())
+            .and_then(|list| {
+                list.iter().min_by_key(|e| match e.outcome {
+                    EvalOutcome::Fail => 0,
+                    EvalOutcome::Unknown => 1,
+                    EvalOutcome::Pass => 2,
+                    EvalOutcome::Inapplicable => 3,
+                })
+            });
         records.push(json!({
             "resource_id": r.resource_id,
             "name": r.name,
             "subscription_id": r.subscription_id,
             "observation_time": r.observation_time,
+            "compliance": worst_eval.map(|e| e.control_id.as_str()),
+            "outcome": worst_eval.map(|e| e.outcome.as_str()),
+            "severity": worst_eval.map(|e| e.severity.as_str()),
             "ticket_number": tickets.first().and_then(|t| t.get("record_number").cloned()),
             "ticket_state": tickets.first().and_then(|t| t.get("lookup_status").cloned()),
         }));
+    }
+    if matched_total > MAX_CHAT_RECORDS {
+        gaps.push(format!(
+            "context capped to first {MAX_CHAT_RECORDS} of {matched_total} matching resources"
+        ));
     }
 
     let snow = db::get_connector_status(&state.pool, "servicenow")
@@ -1357,7 +1513,9 @@ async fn do_backup(
         "backups/estatetrace-backup-{}.zip",
         Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    crate::backup::create_backup(&state.profile, &dest).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    crate::backup::create_backup_with_pool(&state.pool, &state.profile, &dest)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "path": dest.display().to_string() })))
 }
 
@@ -1371,19 +1529,24 @@ async fn evidence_export(
         .get("resource_id")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let tracked = db::tracked_subscription_ids(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let obs = db::latest_observation(&state.pool, resource_id)
         .await
         .ok()
         .flatten();
+    if let Some(ref o) = obs {
+        if !tracked.iter().any(|t| t == o.subscription_id.as_str()) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
     let changes = db::list_changes_for_resource(&state.pool, resource_id)
         .await
         .unwrap_or_default();
-    let evals = db::list_evaluations(&state.pool, 100)
+    let evals = db::list_evaluations_for_resource(&state.pool, resource_id)
         .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| e.resource_id.as_str() == resource_id)
-        .collect::<Vec<_>>();
+        .unwrap_or_default();
     let tickets = db::list_ticket_relationships(&state.pool, resource_id)
         .await
         .unwrap_or_default();
@@ -1406,24 +1569,44 @@ async fn evidence_export(
     ))
 }
 
+fn sanitize_filename_part(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "pack".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn urlencoding_decode(s: &str) -> String {
-    // Resource IDs contain slashes; UI should pass them URL-encoded.
-    let mut out = String::with_capacity(s.len());
+    // Resource IDs contain slashes; UI passes them URL-encoded.
     let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &s[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v as char);
-                i += 3;
-                continue;
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
             }
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -1570,7 +1753,19 @@ mod auth_tests {
         assert!(origin_ok(&headers));
         headers.insert("origin", "https://evil.example".parse().unwrap());
         assert!(!origin_ok(&headers));
+        headers.insert("origin", "http://localhost.evil.example".parse().unwrap());
+        assert!(!origin_ok(&headers));
+        headers.insert("origin", "http://127.0.0.1.evil.example".parse().unwrap());
+        assert!(!origin_ok(&headers));
+        headers.insert("origin", "http://localhost@evil.example".parse().unwrap());
+        assert!(!origin_ok(&headers));
         headers.insert("origin", "null".parse().unwrap());
         assert!(!origin_ok(&headers));
+
+        // When pinned to a specific bind port, other local ports are rejected.
+        assert!(is_loopback_origin_for_port("http://127.0.0.1:8787", Some(8787)));
+        assert!(is_loopback_origin_for_port("http://localhost:8787", Some(8787)));
+        assert!(!is_loopback_origin_for_port("http://127.0.0.1:3000", Some(8787)));
+        assert!(!is_loopback_origin_for_port("http://localhost:5173", Some(8787)));
     }
 }

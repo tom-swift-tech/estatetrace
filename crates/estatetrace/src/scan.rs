@@ -1,9 +1,10 @@
 use crate::state::AppState;
 use anyhow::Result;
-use estatetrace_azure::{run_full_scan_for_subscription, Collector};
-use estatetrace_core::{DecisionKind, ResourceObservation};
+use chrono::Duration;
+use estatetrace_azure::{diff_observations, Collector};
+use estatetrace_core::{ChangeLabel, DecisionKind, ResourceObservation};
 use estatetrace_db as db;
-use estatetrace_policy::{evaluate_pack_on_resources, parse_pack_json, PolicyPack};
+use estatetrace_policy::{evaluate_pack_on_resources_with_rules, parse_pack_json, PolicyPack};
 use tracing::{info, warn};
 
 pub async fn run_scan(state: &AppState) -> Result<()> {
@@ -40,70 +41,127 @@ pub async fn run_scan(state: &AppState) -> Result<()> {
             .filter(|o| o.subscription_id == sub.id)
             .collect();
 
-        let checkpoint = db::get_checkpoint(
-            &state.pool,
-            "azure_resource_graph",
-            sub.id.as_str(),
-        )
-        .await?;
+        // Page inventory in stable resource-ID order; resume from checkpoint if interrupted,
+        // committing each batch before advancing checkpoint (AZ-02).
+        let mut collected: Vec<ResourceObservation> = Vec::new();
+        let mut skip_token: Option<String> =
+            db::get_checkpoint(&state.pool, "azure_resource_graph", sub.id.as_str())
+                .await
+                .unwrap_or(None);
+        let resumed_from_checkpoint = skip_token.is_some();
+        let mut full_pass_complete = false;
+        let mut sub_failed = false;
 
-        match run_full_scan_for_subscription(
-            &collector,
-            sub.tenant_id.as_str(),
-            sub.id.as_str(),
-            &scan_id,
-            &previous,
-            None, // always full pass for MVP correctness; checkpoint retained for resume metadata
-        )
-        .await
-        {
-            Ok((resources, changes, last_cp, complete)) => {
-                for obs in &resources {
-                    db::insert_observation(&state.pool, obs).await?;
+        loop {
+            match collector
+                .collect_subscription_inventory(
+                    sub.tenant_id.as_str(),
+                    sub.id.as_str(),
+                    &scan_id,
+                    skip_token.as_deref(),
+                )
+                .await
+            {
+                Ok(batch) => {
+                    for obs in &batch.resources {
+                        db::insert_observation(&state.pool, obs).await?;
+                    }
+                    collected.extend(batch.resources);
+                    skip_token = batch.checkpoint.clone();
+                    if batch.complete || skip_token.is_none() {
+                        full_pass_complete = true;
+                        db::upsert_coverage(
+                            &state.pool,
+                            "azure_resource_graph",
+                            sub.id.as_str(),
+                            None,
+                            true,
+                            None,
+                        )
+                        .await?;
+                        break;
+                    }
+                    // Persist checkpoint after committing this batch.
+                    db::upsert_coverage(
+                        &state.pool,
+                        "azure_resource_graph",
+                        sub.id.as_str(),
+                        skip_token.as_deref(),
+                        false,
+                        Some("paging in progress"),
+                    )
+                    .await?;
                 }
-                for ch in &changes {
-                    let _ = db::insert_change_event(&state.pool, ch).await?;
+                Err(e) => {
+                    warn!("scan failed for {}: {e}", sub.id);
+                    db::upsert_coverage(
+                        &state.pool,
+                        "azure_resource_graph",
+                        sub.id.as_str(),
+                        skip_token.as_deref(),
+                        false,
+                        Some(&e.to_string()),
+                    )
+                    .await?;
+                    any_error = true;
+                    sub_failed = true;
+                    break;
                 }
-                // Mark missing
+            }
+        }
+
+        // Only emit MissingFromScan when a complete, non-resumed inventory pass succeeded (AZ-02).
+        if full_pass_complete && !sub_failed {
+            let changes = diff_observations(&previous, &collected, &scan_id);
+            for ch in &changes {
+                if resumed_from_checkpoint && ch.label == ChangeLabel::MissingFromScan {
+                    continue;
+                }
+                let _ = db::insert_change_event(&state.pool, ch).await?;
+            }
+            if !resumed_from_checkpoint {
                 for prev in &previous {
-                    if !resources.iter().any(|r| r.resource_id == prev.resource_id) {
+                    if !collected.iter().any(|r| r.resource_id == prev.resource_id) {
+                        // Preserve the resource's actual last_seen observation_time (not Utc::now()).
                         db::mark_missing(
                             &state.pool,
                             prev.resource_id.as_str(),
-                            chrono::Utc::now(),
+                            prev.observation_time,
                         )
                         .await?;
                     }
                 }
-                if complete {
-                    db::upsert_coverage(
-                        &state.pool,
-                        "azure_resource_graph",
-                        sub.id.as_str(),
-                        last_cp.as_deref().or(checkpoint.as_deref()),
-                        true,
-                        None,
-                    )
-                    .await?;
-                } else {
-                    db::upsert_coverage(
-                        &state.pool,
-                        "azure_resource_graph",
-                        sub.id.as_str(),
-                        last_cp.as_deref(),
-                        false,
-                        Some("incomplete page batch"),
-                    )
-                    .await?;
-                    any_error = true;
-                }
-                all_obs.extend(resources);
             }
-            Err(e) => {
-                warn!("scan failed for {}: {e}", sub.id);
+        }
+
+        // Collect Azure Change Analysis records with an overlapping 1h window from last success (AZ-02).
+        let change_since = db::get_last_success(&state.pool, "azure_changes", sub.id.as_str())
+            .await
+            .unwrap_or(None)
+            .map(|t| (t - Duration::hours(1)).to_rfc3339());
+        match collector
+            .collect_changes(sub.id.as_str(), change_since.as_deref())
+            .await
+        {
+            Ok(provider_changes) => {
+                for ch in &provider_changes {
+                    let _ = db::insert_change_event(&state.pool, ch).await?;
+                }
                 db::upsert_coverage(
                     &state.pool,
-                    "azure_resource_graph",
+                    "azure_changes",
+                    sub.id.as_str(),
+                    None,
+                    true,
+                    None,
+                )
+                .await?;
+            }
+            Err(e) => {
+                warn!("change collection failed for {}: {e}", sub.id);
+                db::upsert_coverage(
+                    &state.pool,
+                    "azure_changes",
                     sub.id.as_str(),
                     None,
                     false,
@@ -113,6 +171,8 @@ pub async fn run_scan(state: &AppState) -> Result<()> {
                 any_error = true;
             }
         }
+
+        all_obs.extend(collected);
     }
 
     // Evaluate active packs
@@ -133,6 +193,9 @@ pub async fn run_scan(state: &AppState) -> Result<()> {
 
 async fn evaluate_active_packs(state: &AppState, resources: &[ResourceObservation]) -> Result<()> {
     let packs = db::active_policy_packs(&state.pool).await?;
+    let rules = db::list_classification_rules(&state.pool)
+        .await
+        .unwrap_or_default();
     for p in packs {
         let content = p.get("content").cloned().unwrap_or_default();
         let revision = p
@@ -145,7 +208,7 @@ async fn evaluate_active_packs(state: &AppState, resources: &[ResourceObservatio
         } else {
             parse_pack_json(&content.to_string())?
         };
-        let evals = evaluate_pack_on_resources(&pack.controls, &revision, resources);
+        let evals = evaluate_pack_on_resources_with_rules(&pack.controls, &revision, resources, &rules);
         for ev in evals {
             db::insert_evaluation(&state.pool, &ev).await?;
         }

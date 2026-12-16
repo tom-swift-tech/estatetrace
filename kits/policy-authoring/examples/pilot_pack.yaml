@@ -1,5 +1,5 @@
 schema_version: 1
-id: FNF-PILOT
+id: DEMO-PILOT
 name: Fictional Cloud Standard Pilot
 revision: "1"
 owner: Cloud Governance
@@ -61,6 +61,10 @@ example_cases:
   - control_id: FIN-014
     name: cost center empty
     resource: { tags: { CostCenter: "" } }
+    expected: fail
+  - control_id: FIN-014
+    name: cost center missing in readable tags
+    resource: { tags: {} }
     expected: fail
   - control_id: FIN-014
     name: tags unreadable
