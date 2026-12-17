@@ -2,9 +2,11 @@
 
 mod collector;
 mod discovery;
+mod network;
 
 pub use collector::*;
 pub use discovery::*;
+pub use network::*;
 
 #[cfg(test)]
 mod diff_tests;

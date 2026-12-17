@@ -9,6 +9,7 @@ import Compliance from "./pages/Compliance";
 import Packs from "./pages/Packs";
 import Exports from "./pages/Exports";
 import Operations from "./pages/Operations";
+import NetworkExposure from "./pages/NetworkExposure";
 import Settings from "./pages/Settings";
 
 export default function App() {
@@ -41,6 +42,7 @@ export default function App() {
           </NavLink>
           <NavLink to="/operations">ServiceNow ops</NavLink>
           <NavLink to="/compliance">Compliance</NavLink>
+          <NavLink to="/network">Network exposure</NavLink>
           <NavLink to="/scope">Azure scope</NavLink>
           <NavLink to="/resources">Resources</NavLink>
           <NavLink to="/packs">Policy packs</NavLink>
@@ -60,6 +62,7 @@ export default function App() {
             <Route path="/" element={<Inbox />} />
             <Route path="/operations" element={<Operations />} />
             <Route path="/compliance" element={<Compliance />} />
+            <Route path="/network" element={<NetworkExposure />} />
             <Route path="/scope" element={<Scope />} />
             <Route path="/resources" element={<Resources />} />
             <Route path="/resources/*" element={<ResourceDetail />} />

@@ -44,6 +44,8 @@ pub struct SettingsDoc {
     pub servicenow: Option<Value>,
     pub chat: Option<Value>,
     pub theme_path: Option<String>,
+    #[serde(default)]
+    pub network_eval: crate::NetworkEvalConfig,
 }
 
 impl Default for SettingsDoc {
@@ -57,6 +59,7 @@ impl Default for SettingsDoc {
             servicenow: None,
             chat: None,
             theme_path: None,
+            network_eval: crate::NetworkEvalConfig::default(),
         }
     }
 }

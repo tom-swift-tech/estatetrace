@@ -3,6 +3,7 @@
 pub mod classification;
 pub mod findings;
 pub mod ids;
+pub mod network_acl;
 pub mod observations;
 pub mod scope;
 pub mod time;
@@ -16,6 +17,7 @@ mod classification_tests;
 pub use classification::*;
 pub use findings::*;
 pub use ids::*;
+pub use network_acl::*;
 pub use observations::*;
 pub use scope::*;
 pub use time::*;

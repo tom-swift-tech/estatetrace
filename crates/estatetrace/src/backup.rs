@@ -38,6 +38,10 @@ fn write_backup_zip(db_path: &Path, profile: &Path, dest: &Path) -> Result<()> {
     if settings.exists() {
         add_file(&mut zip, &settings, "settings.json", opts)?;
     }
+    let service_tags = profile.join("service_tags.json");
+    if service_tags.exists() {
+        add_file(&mut zip, &service_tags, "service_tags.json", opts)?;
+    }
 
     add_dir(&mut zip, &profile.join("packs"), "packs", opts)?;
     add_dir(&mut zip, &profile.join("themes"), "themes", opts)?;
@@ -153,6 +157,7 @@ mod tests {
                 "header_name": "Ocp-Apim-Subscription-Key"
             })),
             theme_path: Some("themes/company.yaml".into()),
+            network_eval: Default::default(),
         };
         let text = serde_json::to_string_pretty(&settings).unwrap();
         assert!(!text.to_ascii_lowercase().contains("password"));

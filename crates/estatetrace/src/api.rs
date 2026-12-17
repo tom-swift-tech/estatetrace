@@ -1,3 +1,4 @@
+use crate::network;
 use crate::scan;
 use crate::state::{save_settings, AppState};
 use crate::static_files::static_handler;
@@ -6,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use estatetrace_azure::{discover_tenants_and_subscriptions, suggested_offer_searches};
@@ -69,6 +70,16 @@ pub fn router(state: AppState) -> Router {
         .route("/connectors/status", get(connectors_status))
         .route("/backup", post(do_backup))
         .route("/evidence/export", post(evidence_export))
+        .route(
+            "/network/known-networks",
+            get(list_known_networks_api).post(save_known_network_api),
+        )
+        .route("/network/known-networks/{id}", delete(delete_known_network_api))
+        .route("/network/service-tags", get(service_tags_status))
+        .route("/network/service-tags/refresh", post(refresh_service_tags))
+        .route("/network/scan", post(trigger_network_scan))
+        .route("/network/reevaluate", post(trigger_network_reevaluate))
+        .route("/network/exposure", get(get_network_exposure))
         .with_state(state.clone());
 
     let bind_port = state.bind_port;
@@ -1773,6 +1784,272 @@ async fn evidence_export(
         )],
         bytes,
     ))
+}
+
+async fn list_known_networks_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_session(&state, &headers)?;
+    let networks = db::list_known_networks(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "known_networks": networks })))
+}
+
+#[derive(Deserialize)]
+struct KnownNetworkReq {
+    id: Option<String>,
+    name: String,
+    cidrs: Vec<String>,
+    kind: Option<String>,
+    owner: Option<String>,
+    notes: Option<String>,
+    enabled: Option<bool>,
+}
+
+async fn save_known_network_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KnownNetworkReq>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || req.cidrs.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let cidrs: Vec<String> = req
+        .cidrs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cidrs.is_empty() || cidrs.iter().any(|c| parse_ip_or_range(c).is_none()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let now = Utc::now();
+    let kn = KnownNetwork {
+        id: req
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        name,
+        cidrs,
+        kind: req.kind.unwrap_or_else(|| "internal".into()),
+        owner: req.owner,
+        notes: req.notes,
+        enabled: req.enabled.unwrap_or(true),
+        created_at: now,
+        updated_at: now,
+    };
+    db::upsert_known_network(&state.pool, &kn)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let reevaluated = network::reevaluate_network_exposure(&state).await.unwrap_or(0);
+    Ok(Json(json!({
+        "known_network": kn,
+        "reevaluated": reevaluated,
+    })))
+}
+
+async fn delete_known_network_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let deleted = db::delete_known_network(&state.pool, &id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let reevaluated = network::reevaluate_network_exposure(&state).await.unwrap_or(0);
+    Ok(Json(json!({ "deleted": deleted, "reevaluated": reevaluated })))
+}
+
+async fn service_tags_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_session(&state, &headers)?;
+    let cat = network::load_service_tags(&state.profile);
+    let idx = ServiceTagIndex::from_catalog(&cat);
+    Ok(Json(json!({
+        "refreshed_at": cat.refreshed_at,
+        "source": cat.source,
+        "tag_count": cat.tags.len(),
+        "prefix_count": idx.prefix_count(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct RefreshServiceTagsReq {
+    location: Option<String>,
+    /// Optional raw ServiceTags JSON for offline / air-gapped import.
+    raw_json: Option<Value>,
+}
+
+async fn refresh_service_tags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RefreshServiceTagsReq>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let catalog = if let Some(val) = req.raw_json {
+        estatetrace_azure::parse_service_tags_json(&val, "manual_import")
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        let loc = req.location.unwrap_or_else(|| "eastus".into());
+        estatetrace_azure::fetch_microsoft_service_tags(&loc)
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+    };
+    network::save_service_tags(&state.profile, &catalog)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let idx = ServiceTagIndex::from_catalog(&catalog);
+    let reevaluated = network::reevaluate_network_exposure(&state).await.unwrap_or(0);
+    Ok(Json(json!({
+        "refreshed_at": catalog.refreshed_at,
+        "source": catalog.source,
+        "tag_count": catalog.tags.len(),
+        "prefix_count": idx.prefix_count(),
+        "reevaluated": reevaluated,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct NetworkScanReq {
+    #[serde(default)]
+    tracked_only: bool,
+    /// Optional: include Visual Studio, Developer/DevTest, and Pay-As-You-Go subscriptions (off by default).
+    #[serde(default)]
+    include_dev_and_payg: bool,
+}
+
+async fn trigger_network_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<NetworkScanReq>,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let all_tenant = !req.tracked_only;
+    let include_dev = req.include_dev_and_payg;
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            if let Err(e) =
+                network::run_network_exposure_scan(&state, all_tenant, include_dev).await
+            {
+                tracing::error!("network exposure scan error: {e}");
+            }
+        }
+    });
+    Ok(Json(json!({
+        "started": true,
+        "all_accessible_in_tenant": all_tenant,
+        "include_dev_and_payg": include_dev,
+    })))
+}
+
+async fn trigger_network_reevaluate(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    require_mutation(&state, &headers)?;
+    let count = network::reevaluate_network_exposure(&state)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(json!({ "reevaluated": count })))
+}
+
+#[derive(Deserialize)]
+struct ExposureQuery {
+    verdict: Option<String>,
+    outcome: Option<String>,
+    subscription_id: Option<String>,
+    resource_type: Option<String>,
+}
+
+async fn get_network_exposure(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ExposureQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    require_session(&state, &headers)?;
+    let all = db::list_network_exposure_findings(&state.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut summary = json!({
+        "total": all.len(),
+        "fail": 0,
+        "pass": 0,
+        "unknown": 0,
+        "unrestricted_public": 0,
+        "public_ip_allowed": 0,
+        "allow_azure_services": 0,
+        "internal_only": 0,
+        "microsoft_only": 0,
+        "public_disabled": 0,
+        "unreadable": 0,
+    });
+    if let Some(m) = summary.as_object_mut() {
+        for r in &all {
+            let ok = r.outcome.as_str();
+            let vk = r.verdict.as_str();
+            if let Some(v) = m.get_mut(ok).and_then(|x| x.as_u64()) {
+                m.insert(ok.into(), json!(v + 1));
+            }
+            if let Some(v) = m.get_mut(vk).and_then(|x| x.as_u64()) {
+                m.insert(vk.into(), json!(v + 1));
+            }
+        }
+    }
+
+    let findings: Vec<_> = all
+        .into_iter()
+        .filter(|r| {
+            q.verdict
+                .as_deref()
+                .map(|v| r.verdict.as_str() == v)
+                .unwrap_or(true)
+        })
+        .filter(|r| {
+            q.outcome
+                .as_deref()
+                .map(|o| r.outcome.as_str() == o)
+                .unwrap_or(true)
+        })
+        .filter(|r| {
+            q.subscription_id
+                .as_deref()
+                .map(|s| r.subscription_id.eq_ignore_ascii_case(s))
+                .unwrap_or(true)
+        })
+        .filter(|r| {
+            q.resource_type
+                .as_deref()
+                .map(|t| r.resource_type.eq_ignore_ascii_case(t))
+                .unwrap_or(true)
+        })
+        .collect();
+
+    let cat = network::load_service_tags(&state.profile);
+    let idx = ServiceTagIndex::from_catalog(&cat);
+    let known_networks = db::list_known_networks(&state.pool)
+        .await
+        .unwrap_or_default();
+
+    Ok(Json(json!({
+        "summary": summary,
+        "findings": findings,
+        "known_networks": known_networks,
+        "service_tags": {
+            "refreshed_at": cat.refreshed_at,
+            "source": cat.source,
+            "tag_count": cat.tags.len(),
+            "prefix_count": idx.prefix_count(),
+        },
+        "network_eval": state.settings.read().await.network_eval,
+    })))
 }
 
 fn sanitize_filename_part(s: &str) -> String {

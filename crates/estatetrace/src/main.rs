@@ -1,5 +1,6 @@
 mod api;
 mod backup;
+mod network;
 mod profile;
 mod scan;
 mod scheduler;
@@ -31,6 +32,15 @@ enum Commands {
     },
     /// Run a manual inventory scan using the shared collector.
     Scan,
+    /// Scan the Azure tenant for publicly exposable resources and test resource-level ACLs.
+    NetworkScan {
+        /// Scan only explicitly tracked subscriptions instead of all accessible tenant subscriptions.
+        #[arg(long)]
+        tracked_only: bool,
+        /// Include Visual Studio, Developer/DevTest, and Pay-As-You-Go subscriptions (excluded by default).
+        #[arg(long)]
+        include_dev_and_payg: bool,
+    },
     /// Create a consistent backup archive.
     Backup {
         #[arg(long)]
@@ -78,6 +88,25 @@ async fn main() -> Result<()> {
         Commands::Scan => {
             let state = AppState::bootstrap().await?;
             scan::run_scan(&state).await?;
+        }
+        Commands::NetworkScan {
+            tracked_only,
+            include_dev_and_payg,
+        } => {
+            let state = AppState::bootstrap().await?;
+            let summary =
+                network::run_network_exposure_scan(&state, !tracked_only, include_dev_and_payg)
+                    .await?;
+            println!(
+                "network scan {} complete: {} subscriptions ({} VS/dev/PAYG excluded), {} resources ({} failing, {} passing, {} unknown)",
+                summary.scan_id,
+                summary.subscriptions_scanned,
+                summary.subscriptions_excluded_dev_payg,
+                summary.resources_scanned,
+                summary.failing,
+                summary.passing,
+                summary.unknown
+            );
         }
         Commands::Backup { out } => {
             let state = AppState::bootstrap().await?;

@@ -20,7 +20,7 @@ pub struct InventoryBatch {
 }
 
 pub struct Collector {
-    client: Client,
+    pub(crate) client: Client,
 }
 
 impl Collector {
@@ -222,7 +222,7 @@ impl Collector {
         Ok(out)
     }
 
-    async fn arg_query_with_retry(&self, body: Value) -> Result<Value> {
+    pub(crate) async fn arg_query_with_retry(&self, body: Value) -> Result<Value> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;

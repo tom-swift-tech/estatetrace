@@ -1486,6 +1486,126 @@ pub async fn save_incident_lookup(
     Ok(id)
 }
 
+pub async fn list_known_networks(pool: &SqlitePool) -> Result<Vec<KnownNetwork>> {
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            String,
+        ),
+    >(
+        "SELECT id, name, cidrs_json, kind, owner, notes, enabled, created_at, updated_at
+         FROM known_networks ORDER BY name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, name, cidrs, kind, owner, notes, enabled, created, updated)| KnownNetwork {
+                id,
+                name,
+                cidrs: serde_json::from_str(&cidrs).unwrap_or_default(),
+                kind,
+                owner,
+                notes,
+                enabled: enabled != 0,
+                created_at: DateTime::parse_from_rfc3339(&created)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&updated)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            },
+        )
+        .collect())
+}
+
+pub async fn upsert_known_network(pool: &SqlitePool, kn: &KnownNetwork) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO known_networks(id, name, cidrs_json, kind, owner, notes, enabled, created_at, updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET
+           name=excluded.name,
+           cidrs_json=excluded.cidrs_json,
+           kind=excluded.kind,
+           owner=excluded.owner,
+           notes=excluded.notes,
+           enabled=excluded.enabled,
+           updated_at=excluded.updated_at",
+    )
+    .bind(&kn.id)
+    .bind(&kn.name)
+    .bind(serde_json::to_string(&kn.cidrs)?)
+    .bind(&kn.kind)
+    .bind(&kn.owner)
+    .bind(&kn.notes)
+    .bind(kn.enabled as i64)
+    .bind(kn.created_at.to_rfc3339())
+    .bind(kn.updated_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_known_network(pool: &SqlitePool, id: &str) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM known_networks WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn replace_network_exposure_findings(
+    pool: &SqlitePool,
+    results: &[NetworkExposureResult],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM network_exposure_findings")
+        .execute(&mut *tx)
+        .await?;
+    for r in results {
+        sqlx::query(
+            "INSERT INTO network_exposure_findings(
+                resource_id, subscription_id, tenant_id, resource_type, name,
+                verdict, outcome, result_json, evaluated_at)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(&r.resource_id)
+        .bind(&r.subscription_id)
+        .bind(&r.tenant_id)
+        .bind(&r.resource_type)
+        .bind(&r.name)
+        .bind(r.verdict.as_str())
+        .bind(r.outcome.as_str())
+        .bind(serde_json::to_string(r)?)
+        .bind(r.evaluated_at.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn list_network_exposure_findings(pool: &SqlitePool) -> Result<Vec<NetworkExposureResult>> {
+    let rows = sqlx::query_as::<_, (String,)>(
+        "SELECT result_json FROM network_exposure_findings ORDER BY outcome ASC, name ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(json_s,)| serde_json::from_str::<NetworkExposureResult>(&json_s).ok())
+        .collect())
+}
+
 pub async fn insert_exception(pool: &SqlitePool, ex: &ExceptionRecord) -> Result<()> {
     sqlx::query(
         "INSERT INTO exceptions(id, resource_id, control_id, reason, approved_by, expires_at, created_at)

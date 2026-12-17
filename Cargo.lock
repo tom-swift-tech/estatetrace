@@ -666,6 +666,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "estatetrace-core",
+ "futures",
  "reqwest",
  "serde",
  "serde_json",
@@ -680,6 +681,7 @@ name = "estatetrace-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ipnet",
  "serde",
  "serde_json",
  "thiserror",
