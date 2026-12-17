@@ -12,6 +12,7 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub profile: PathBuf,
     pub session_token: String,
+    pub bind_port: Option<u16>,
     pub settings: Arc<RwLock<SettingsDoc>>,
     pub scan_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -28,11 +29,13 @@ impl AppState {
         std::fs::create_dir_all(profile.join("backups"))?;
         let pool = estatetrace_db::open_db(&profile.join("estatetrace.db")).await?;
         let settings = load_settings_from(&profile.join("settings.json"))?;
-        let session_token = ensure_session_token(&pool).await?;
+        // Ephemeral per-process session token so it is never written to SQLite or backups.
+        let session_token = Uuid::new_v4().to_string();
         Ok(Self {
             pool,
             profile,
             session_token,
+            bind_port: None,
             settings: Arc::new(RwLock::new(settings)),
             scan_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
@@ -58,13 +61,4 @@ pub async fn save_settings(state: &AppState) -> Result<()> {
     let s = state.settings.read().await.clone();
     std::fs::write(&path, serde_json::to_string_pretty(&s)?)?;
     Ok(())
-}
-
-async fn ensure_session_token(pool: &SqlitePool) -> Result<String> {
-    if let Some(t) = estatetrace_db::meta_get(pool, "session_token").await? {
-        return Ok(t);
-    }
-    let token = Uuid::new_v4().to_string();
-    estatetrace_db::meta_set(pool, "session_token", &token).await?;
-    Ok(token)
 }

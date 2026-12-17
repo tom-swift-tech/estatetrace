@@ -1,5 +1,6 @@
 use crate::state::AppState;
 use anyhow::Result;
+use chrono::Duration;
 use estatetrace_azure::{diff_observations, Collector};
 use estatetrace_core::{
     classify, ChangeLabel, ClassifyInput, DecisionKind, ResourceId, ResourceObservation,
@@ -67,12 +68,8 @@ pub async fn run_scan_for(state: &AppState, subscription_ids: Option<&[String]>)
             .filter(|o| o.subscription_id == sub.id)
             .collect();
 
-        let start_checkpoint = db::get_checkpoint(
-            &state.pool,
-            "azure_resource_graph",
-            sub.id.as_str(),
-        )
-        .await?;
+        let start_checkpoint =
+            db::get_checkpoint(&state.pool, "azure_resource_graph", sub.id.as_str()).await?;
         let started_from_beginning = start_checkpoint.is_none();
 
         match scan_subscription_paged(
@@ -117,6 +114,45 @@ pub async fn run_scan_for(state: &AppState, subscription_ids: Option<&[String]>)
                 any_error = true;
             }
         }
+
+        // Collect Azure Change Analysis records with an overlapping 1h window from last success (AZ-02).
+        let change_since = db::get_last_success(&state.pool, "azure_changes", sub.id.as_str())
+            .await
+            .unwrap_or(None)
+            .map(|t| (t - Duration::hours(1)).to_rfc3339());
+        match collector
+            .collect_changes(sub.id.as_str(), change_since.as_deref())
+            .await
+        {
+            Ok(provider_changes) => {
+                for ch in &provider_changes {
+                    let _ = db::insert_change_event(&state.pool, ch).await?;
+                }
+                db::upsert_coverage(
+                    &state.pool,
+                    "azure_changes",
+                    sub.id.as_str(),
+                    None,
+                    true,
+                    None,
+                )
+                .await?;
+            }
+            Err(e) => {
+                warn!("change collection failed for {}: {e}", sub.id);
+                db::upsert_coverage(
+                    &state.pool,
+                    "azure_changes",
+                    sub.id.as_str(),
+                    None,
+                    false,
+                    Some(&e.to_string()),
+                )
+                .await?;
+                any_error = true;
+            }
+        }
+
     }
 
     // A failed pack write rolls back that pack only; the scan is then partial (spec §7).
@@ -224,14 +260,14 @@ async fn scan_subscription_paged(
                         db::mark_missing(
                             &state.pool,
                             prev.resource_id.as_str(),
-                            chrono::Utc::now(),
+                            prev.observation_time,
                         )
                         .await?;
                     }
                 }
             }
 
-            let mut changes = if infer_deletions {
+            let changes = if infer_deletions {
                 diff_observations(previous, &all_new, scan_id)
             } else {
                 // Resumed tail, or a guarded drop: emit create/update for seen resources,
@@ -247,8 +283,6 @@ async fn scan_subscription_paged(
                     .collect()
             };
 
-            let provider_changes = collector.collect_changes(subscription_id, None).await?;
-            changes.extend(provider_changes);
             for ch in &changes {
                 let _ = db::insert_change_event(&state.pool, ch).await?;
             }

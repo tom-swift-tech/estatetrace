@@ -1,7 +1,9 @@
 mod api;
 mod backup;
+mod network;
 mod profile;
 mod scan;
+mod scheduler;
 mod state;
 mod static_files;
 mod theme;
@@ -30,6 +32,15 @@ enum Commands {
     },
     /// Run a manual inventory scan using the shared collector.
     Scan,
+    /// Scan the Azure tenant for publicly exposable resources and test resource-level ACLs.
+    NetworkScan {
+        /// Scan only explicitly tracked subscriptions instead of all accessible tenant subscriptions.
+        #[arg(long)]
+        tracked_only: bool,
+        /// Include Visual Studio, Developer/DevTest, and Pay-As-You-Go subscriptions (excluded by default).
+        #[arg(long)]
+        include_dev_and_payg: bool,
+    },
     /// Create a consistent backup archive.
     Backup {
         #[arg(long)]
@@ -56,10 +67,16 @@ async fn main() -> Result<()> {
         open: true,
     }) {
         Commands::Serve { bind, open } => {
-            let state = AppState::bootstrap().await?;
-            spawn_periodic_scan(state.clone());
-            let app = api::router(state.clone());
             let addr: SocketAddr = bind.parse()?;
+            if !addr.ip().is_loopback() {
+                anyhow::bail!(
+                    "EstateTrace local MVP must bind to loopback only (127.0.0.1 or ::1); got {addr}"
+                );
+            }
+            let mut state = AppState::bootstrap().await?;
+            state.bind_port = Some(addr.port());
+            scheduler::start(state.clone());
+            let app = api::router(state.clone());
             tracing::info!("EstateTrace listening on http://{addr}");
             if open {
                 let url = format!("http://{addr}/");
@@ -72,15 +89,34 @@ async fn main() -> Result<()> {
             let state = AppState::bootstrap().await?;
             scan::run_scan(&state).await?;
         }
+        Commands::NetworkScan {
+            tracked_only,
+            include_dev_and_payg,
+        } => {
+            let state = AppState::bootstrap().await?;
+            let summary =
+                network::run_network_exposure_scan(&state, !tracked_only, include_dev_and_payg)
+                    .await?;
+            println!(
+                "network scan {} complete: {} subscriptions ({} VS/dev/PAYG excluded), {} resources ({} failing, {} passing, {} unknown)",
+                summary.scan_id,
+                summary.subscriptions_scanned,
+                summary.subscriptions_excluded_dev_payg,
+                summary.resources_scanned,
+                summary.failing,
+                summary.passing,
+                summary.unknown
+            );
+        }
         Commands::Backup { out } => {
-            let profile = profile::profile_dir()?;
+            let state = AppState::bootstrap().await?;
             let dest = out.unwrap_or_else(|| {
-                profile.join(format!(
+                state.profile.join(format!(
                     "backups/estatetrace-backup-{}.zip",
                     chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
                 ))
             });
-            backup::create_backup(&profile, &dest)?;
+            backup::create_backup_with_pool(&state.pool, &state.profile, &dest).await?;
             println!("backup written to {}", dest.display());
         }
         Commands::Restore { archive, profile } => {
@@ -96,20 +132,6 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn spawn_periodic_scan(state: state::AppState) {
-    tokio::spawn(async move {
-        loop {
-            let minutes = state.settings.read().await.scan_interval_minutes.max(1);
-            let dur = std::time::Duration::from_secs(minutes * 60);
-            tokio::time::sleep(dur).await;
-            tracing::info!("periodic scan starting (interval {minutes}m)");
-            if let Err(e) = scan::run_scan(&state).await {
-                tracing::error!("periodic scan error: {e}");
-            }
-        }
-    });
 }
 
 /// Minimal opener without extra crate dependency issues on Windows.

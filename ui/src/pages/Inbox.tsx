@@ -18,6 +18,7 @@ interface DiscoveredSubscription {
   tenant_id: string;
   state: string;
 }
+import type { QueuesResponse, SavedView } from "../types";
 
 export default function Inbox() {
   const [rows, setRows] = useState<InboxRow[]>([]);
@@ -33,6 +34,9 @@ export default function Inbox() {
     () => localStorage.getItem("estatetrace.subscription_id") || "",
   );
   const [subscriptions, setSubscriptions] = useState<DiscoveredSubscription[]>([]);
+  const [views, setViews] = useState<SavedView[]>([]);
+  const [viewName, setViewName] = useState("");
+  const [queues, setQueues] = useState<QueuesResponse | null>(null);
   const [lastVisit, setLastVisit] = useState<string | null>(null);
   const [lastScanAt, setLastScanAt] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -113,7 +117,52 @@ export default function Inbox() {
     load();
   }, [env, severity, subscriptionId, groupBy, includeHygiene]);
 
+  useEffect(() => {
+    api<{ views: SavedView[] }>("/views")
+      .then((d) => setViews(d.views || []))
+      .catch(() => {});
+    api<QueuesResponse>("/connectors/servicenow/queues")
+      .then(setQueues)
+      .catch(() => {});
+  }, []);
+
   const sinceCount = rows.filter((r) => r.since_last_visit).length;
+
+  async function saveCurrentView() {
+    if (!viewName.trim()) return;
+    await api("/views", {
+      method: "POST",
+      body: JSON.stringify({
+        id: "",
+        name: viewName.trim(),
+        filter: {
+          environment: env || null,
+          severity: severity || null,
+          subscription_id: subscriptionId.trim() || null,
+          tracked_resources_only: true,
+        },
+        group_by: groupBy || null,
+        sort_by: "severity",
+        updated_at: new Date().toISOString(),
+      }),
+    });
+    setViewName("");
+    const d = await api<{ views: SavedView[] }>("/views");
+    setViews(d.views || []);
+  }
+
+  function applySavedView(v: SavedView) {
+    setEnv(v.filter.environment ?? "");
+    setSeverity(v.filter.severity ?? "");
+    setSubscriptionId(v.filter.subscription_id ?? "");
+    setGroupBy(
+      v.group_by === "subscription" ||
+        v.group_by === "owner" ||
+        v.group_by === "application"
+        ? v.group_by
+        : "",
+    );
+  }
 
   async function askAboutView() {
     setAskBusy(true);
@@ -172,9 +221,33 @@ export default function Inbox() {
       setScanBusy(false);
     }
   }
+  const hasSnowData =
+    queues &&
+    ((queues.executed?.length || 0) > 0 ||
+      (queues.scheduled_today?.length || 0) > 0 ||
+      (queues.high_priority_incidents?.length || 0) > 0);
 
   return (
     <div>
+      {hasSnowData && queues && (
+        <div className="grid-3" style={{ marginBottom: "1rem" }}>
+          <Link to="/operations" className="panel" style={{ marginBottom: 0 }}>
+            <div className="muted">Changes executed (48h)</div>
+            <div className="stat">{queues.executed.length}</div>
+          </Link>
+          <Link to="/operations" className="panel" style={{ marginBottom: 0 }}>
+            <div className="muted">Changes scheduled today</div>
+            <div className="stat">{queues.scheduled_today.length}</div>
+          </Link>
+          <Link to="/operations" className="panel" style={{ marginBottom: 0 }}>
+            <div className="muted">Ongoing P1/P2 incidents</div>
+            <div className="stat" style={{ color: "var(--et-fail)" }}>
+              {queues.high_priority_incidents.length}
+            </div>
+          </Link>
+        </div>
+      )}
+
       <div className="toolbar">
         <label>
           Environment
@@ -276,6 +349,39 @@ export default function Inbox() {
             : subscriptionId
             ? "Scan selected subscription"
             : "Run scan"}
+        </button>
+      </div>
+
+      <div className="toolbar" style={{ marginTop: "-0.25rem" }}>
+        {views.length > 0 && (
+          <select
+            style={{ maxWidth: 220 }}
+            defaultValue=""
+            onChange={(e) => {
+              const found = views.find((v) => v.id === e.target.value);
+              if (found) applySavedView(found);
+            }}
+          >
+            <option value="">Saved views ({views.length})…</option>
+            {views.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.name}
+              </option>
+            ))}
+          </select>
+        )}
+        <input
+          style={{ maxWidth: 200 }}
+          placeholder="Save view as…"
+          value={viewName}
+          onChange={(e) => setViewName(e.target.value)}
+        />
+        <button
+          className="secondary"
+          disabled={!viewName.trim()}
+          onClick={saveCurrentView}
+        >
+          Save view
         </button>
       </div>
 

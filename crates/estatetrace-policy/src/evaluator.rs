@@ -278,6 +278,11 @@ fn leaf_core(leaf: &Leaf, view: &Value) -> CheckResult {
             }
         }
         Operator::Nonempty => match actual {
+            // A readable parent without the key (`tags: {}`) is a real miss; an unreadable
+            // parent (no `tags` at all) stays unknown.
+            None if parent_is_object(view, field) => {
+                CheckResult::fail(format!("{label} is missing"))
+            }
             None => not_present(field),
             Some(Value::Null) => CheckResult::fail(format!("{label} is empty{suffix}")),
             Some(Value::String(s)) if s.trim().is_empty() => {
@@ -505,6 +510,17 @@ fn leaf_core(leaf: &Leaf, view: &Value) -> CheckResult {
     };
     r.assumed_default = assumed;
     r
+}
+
+fn parent_is_object(view: &Value, field: &str) -> bool {
+    let parent = match field.strip_prefix("tags.") {
+        Some(_) => Some("tags"),
+        None => field.rsplit_once('.').map(|(p, _)| p),
+    };
+    match parent {
+        Some(p) => matches!(field_value(view, p), Some(Value::Object(_))),
+        None => false,
+    }
 }
 
 fn not_present(field: &str) -> CheckResult {

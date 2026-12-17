@@ -50,6 +50,8 @@ pub struct SettingsDoc {
     /// Collection guards (P5, spec §4.6 `ScanGuards`).
     #[serde(default)]
     pub scan_guards: ScanGuards,
+    #[serde(default)]
+    pub network_eval: crate::NetworkEvalConfig,
 }
 
 /// Guards against inferring deletions from a suspicious inventory (port of azcompliance's
@@ -183,6 +185,7 @@ impl Default for SettingsDoc {
             theme_path: None,
             ownership: None,
             scan_guards: ScanGuards::default(),
+            network_eval: crate::NetworkEvalConfig::default(),
         }
     }
 }

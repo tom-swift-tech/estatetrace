@@ -1,18 +1,74 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import type {
+  ChangesBeforeResponse,
+  IncidentChangeMatch,
+  QueuesResponse,
+  SnTicket,
+} from "../types";
+
+function MatchTable({
+  heading,
+  matches,
+}: {
+  heading: string;
+  matches: IncidentChangeMatch[];
+}) {
+  if (!matches.length) return null;
+  return (
+    <div style={{ marginTop: "0.75rem" }}>
+      <strong>
+        {heading} ({matches.length})
+      </strong>
+      <table style={{ marginTop: "0.35rem" }}>
+        <thead>
+          <tr>
+            <th>Ticket</th>
+            <th>Summary</th>
+            <th>Match reasons</th>
+            <th>Actual end / elapsed</th>
+          </tr>
+        </thead>
+        <tbody>
+          {matches.map((m) => (
+            <tr key={`${m.match_kind}-${m.change.sys_id}`}>
+              <td>
+                <a href={m.change.link} target="_blank" rel="noreferrer">
+                  {m.change.number}
+                </a>
+              </td>
+              <td>{m.change.short_description}</td>
+              <td>
+                {m.reasons.map((r) => (
+                  <span key={r} className="badge prod" style={{ marginRight: 4 }}>
+                    {r}
+                  </span>
+                ))}
+              </td>
+              <td className="muted">
+                {m.change.actual_end || m.change.actual_start || "—"}
+                {m.elapsed_to_incident ? ` (${m.elapsed_to_incident} prior)` : ""}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
 
 export default function Operations() {
-  const [queues, setQueues] = useState<any>(null);
-  const [incidentDetail, setIncidentDetail] = useState<any>(null);
+  const [queues, setQueues] = useState<QueuesResponse | null>(null);
+  const [incidentDetail, setIncidentDetail] = useState<ChangesBeforeResponse | null>(null);
   const [error, setError] = useState("");
 
   async function load() {
     try {
-      const q = await api("/connectors/servicenow/queues");
+      const q = await api<QueuesResponse>("/connectors/servicenow/queues");
       setQueues(q);
       setError("");
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -25,12 +81,13 @@ export default function Operations() {
     rows,
   }: {
     title: string;
-    rows: any[];
+    rows: SnTicket[] | undefined;
   }) {
+    const list = rows || [];
     return (
       <div className="panel">
         <strong>
-          {title} ({rows?.length || 0})
+          {title} ({list.length})
         </strong>
         <table>
           <thead>
@@ -42,7 +99,7 @@ export default function Operations() {
             </tr>
           </thead>
           <tbody>
-            {(rows || []).slice(0, 8).map((r) => (
+            {list.slice(0, 8).map((r) => (
               <tr key={r.sys_id}>
                 <td>
                   <a href={r.link} target="_blank" rel="noreferrer">
@@ -57,11 +114,11 @@ export default function Operations() {
                 <td className="muted">
                   {r.actual_end || r.planned_start || r.opened_at}
                   {title.includes("incident") && (
-                    <div>
+                    <div style={{ marginTop: "0.25rem" }}>
                       <button
                         className="secondary"
                         onClick={async () => {
-                          const d = await api(
+                          const d = await api<ChangesBeforeResponse>(
                             `/connectors/servicenow/incidents/${r.sys_id}/changes-before`,
                           );
                           setIncidentDetail(d);
@@ -86,12 +143,13 @@ export default function Operations() {
         <button
           onClick={async () => {
             try {
-              const q = await api("/connectors/servicenow/queues", {
+              const q = await api<QueuesResponse>("/connectors/servicenow/queues", {
                 method: "POST",
                 body: "{}",
               });
               setQueues(q);
-            } catch (e: any) {
+              setError("");
+            } catch {
               setError(
                 "ServiceNow disconnected or unavailable. Core dashboard still works.",
               );
@@ -114,7 +172,30 @@ export default function Operations() {
       {incidentDetail && (
         <div className="panel">
           <strong>Changes before incident</strong>
-          <div className="pre">{JSON.stringify(incidentDetail, null, 2)}</div>
+          <div className="muted" style={{ marginTop: "0.25rem" }}>
+            Anchor: {incidentDetail.anchor || "unavailable"} (
+            {incidentDetail.anchor_source || "none"}) · Lookback:{" "}
+            {incidentDetail.lookback_hours ?? 48}h · Coverage:{" "}
+            {incidentDetail.coverage || "unknown"}
+          </div>
+          {incidentDetail.coverage && incidentDetail.coverage !== "complete" && (
+            <div className="badge unknown" style={{ marginTop: "0.4rem" }}>
+              Partial coverage: {incidentDetail.coverage}
+            </div>
+          )}
+          {incidentDetail.message && (
+            <div className="muted" style={{ marginTop: "0.5rem" }}>
+              {incidentDetail.message}
+            </div>
+          )}
+          <MatchTable
+            heading="Implementing at incident start"
+            matches={incidentDetail.implementing_at_start || []}
+          />
+          <MatchTable
+            heading="Completed before incident"
+            matches={incidentDetail.completed || []}
+          />
         </div>
       )}
     </div>

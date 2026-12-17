@@ -47,6 +47,7 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("../migrations/004_classification.sql")),
     (5, include_str!("../migrations/005_observation_arm_meta.sql")),
     (6, include_str!("../migrations/006_findings.sql")),
+    (7, include_str!("../migrations/007_network_exposure.sql")),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
@@ -147,4 +148,38 @@ pub async fn meta_set(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Produce a consistent, standalone SQLite snapshot file using `VACUUM INTO`.
+pub async fn vacuum_into(pool: &SqlitePool, dest: &Path) -> Result<()> {
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    let path_str = dest.to_string_lossy().replace('\'', "''");
+    let sql = format!("VACUUM INTO '{path_str}'");
+    sqlx::query(&sql)
+        .execute(pool)
+        .await
+        .with_context(|| format!("VACUUM INTO {}", dest.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn policy_packs_allow_multiple_revisions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = open_db(&dir.path().join("test.db")).await.expect("open_db");
+        let content = serde_json::json!({ "controls": [] });
+        save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), true, &content)
+            .await
+            .expect("rev 1");
+        save_policy_pack(&pool, "PACK-1", "Pack", "2", None, Some("op"), true, &content)
+            .await
+            .expect("rev 2");
+        let packs = list_policy_packs(&pool).await.expect("list");
+        assert_eq!(packs.len(), 2);
+    }
 }

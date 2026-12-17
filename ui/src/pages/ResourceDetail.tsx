@@ -442,6 +442,7 @@ export default function ResourceDetail() {
           a.href = url;
           a.download = "evidence.json";
           a.click();
+          URL.revokeObjectURL(url);
         }}
       >
         Export evidence

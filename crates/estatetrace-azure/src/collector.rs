@@ -20,7 +20,7 @@ pub struct InventoryBatch {
 }
 
 pub struct Collector {
-    client: Client,
+    pub(crate) client: Client,
 }
 
 impl Collector {
@@ -41,8 +41,9 @@ impl Collector {
         scan_id: &str,
         skip_token: Option<&str>,
     ) -> Result<InventoryBatch> {
+        let sub_escaped = subscription_id.replace('\'', "''");
         let query = format!(
-            "Resources | where subscriptionId =~ '{subscription_id}' | order by id asc | project id, name, type, location, resourceGroup, subscriptionId, tenantId, tags, properties, kind, sku, identity, plan, zones, managedBy, extendedLocation"
+            "Resources | where subscriptionId =~ '{sub_escaped}' | order by id asc | project id, name, type, location, resourceGroup, subscriptionId, tenantId, tags, properties, kind, sku, identity, plan, zones, managedBy, extendedLocation"
         );
 
         let mut body = json!({
@@ -128,81 +129,96 @@ impl Collector {
         })
     }
 
-    /// Collect Azure change analysis records for a subscription (14-day provider window).
+    /// Collect Azure change analysis records for a subscription (14-day provider window), paginated.
     pub async fn collect_changes(
         &self,
         subscription_id: &str,
         since: Option<&str>,
     ) -> Result<Vec<ChangeEvent>> {
+        let sub_escaped = subscription_id.replace('\'', "''");
         let since_clause = since
-            .map(|s| format!("| where changeAttributes.timestamp >= datetime('{s}')"))
+            .map(|s| format!("| where changeAttributes.timestamp >= datetime('{}')", s.replace('\'', "''")))
             .unwrap_or_default();
         let query = format!(
-            "resourcechanges | where subscriptionId =~ '{subscription_id}' {since_clause} | order by changeAttributes.timestamp asc | project id, resourceId=properties.targetResourceId, timestamp=changeAttributes.timestamp, changeType=properties.changeType, changes=properties.changes"
+            "resourcechanges | where subscriptionId =~ '{sub_escaped}' {since_clause} | order by changeAttributes.timestamp asc | project id, resourceId=properties.targetResourceId, timestamp=changeAttributes.timestamp, changeType=properties.changeType, changes=properties.changes"
         );
-        let body = json!({
-            "subscriptions": [subscription_id],
-            "query": query,
-            "options": { "resultFormat": "objectArray", "$top": PAGE_SIZE }
-        });
 
-        let data = match self.arg_query_with_retry(body).await {
-            Ok(d) => d,
-            Err(e) => {
-                warn!("change query failed for {subscription_id}: {e}");
-                return Ok(vec![]);
-            }
-        };
-
-        let arr = data
-            .get("data")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
         let now = Utc::now();
         let mut out = Vec::new();
-        for row in arr {
-            let source_event_id = row
-                .get("id")
+        let mut skip_token: Option<String> = None;
+
+        loop {
+            let mut body = json!({
+                "subscriptions": [subscription_id],
+                "query": query,
+                "options": { "resultFormat": "objectArray", "$top": PAGE_SIZE }
+            });
+            if let Some(ref tok) = skip_token {
+                body["options"]["$skipToken"] = json!(tok);
+            }
+
+            let data = self
+                .arg_query_with_retry(body)
+                .await
+                .with_context(|| format!("change query failed for {subscription_id}"))?;
+
+            let arr = data
+                .get("data")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for row in arr {
+                let source_event_id = row
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let rid = row
+                    .get("resourceId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if rid.is_empty() {
+                    continue;
+                }
+                let event_time = row
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                let change_type = row
+                    .get("changeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Update");
+                let label = match change_type {
+                    "Create" => ChangeLabel::Created,
+                    "Delete" => ChangeLabel::ConfirmedDeleted,
+                    _ => ChangeLabel::Updated,
+                };
+                let changes = row.get("changes").cloned().unwrap_or(json!({}));
+                out.push(ChangeEvent {
+                    id: Uuid::new_v4().to_string(),
+                    resource_id: ResourceId::new(rid),
+                    subscription_id: SubscriptionId::new(subscription_id.to_string()),
+                    source_event_id,
+                    label,
+                    times: DualTime {
+                        event_time,
+                        observation_time: now,
+                    },
+                    before: None,
+                    after: Some(changes.clone()),
+                    property_diffs: changes,
+                });
+            }
+
+            skip_token = data
+                .get("$skipToken")
+                .or_else(|| data.pointer("/options/$skipToken"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let rid = row
-                .get("resourceId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if rid.is_empty() {
-                continue;
+            if skip_token.is_none() {
+                break;
             }
-            let event_time = row
-                .get("timestamp")
-                .and_then(|v| v.as_str())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc));
-            let change_type = row
-                .get("changeType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Update");
-            let label = match change_type {
-                "Create" => ChangeLabel::Created,
-                "Delete" => ChangeLabel::ConfirmedDeleted,
-                _ => ChangeLabel::Updated,
-            };
-            let changes = row.get("changes").cloned().unwrap_or(json!({}));
-            out.push(ChangeEvent {
-                id: Uuid::new_v4().to_string(),
-                resource_id: ResourceId::new(rid),
-                subscription_id: SubscriptionId::new(subscription_id.to_string()),
-                source_event_id,
-                label,
-                times: DualTime {
-                    event_time,
-                    observation_time: now,
-                },
-                before: None,
-                after: Some(changes.clone()),
-                property_diffs: changes,
-            });
         }
         Ok(out)
     }
@@ -238,7 +254,7 @@ impl Collector {
         Ok(out)
     }
 
-    async fn arg_query_with_retry(&self, body: Value) -> Result<Value> {
+    pub(crate) async fn arg_query_with_retry(&self, body: Value) -> Result<Value> {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
