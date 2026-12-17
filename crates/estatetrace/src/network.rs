@@ -4,11 +4,12 @@ use estatetrace_azure::{
     discover_tenants_and_subscriptions, Collector, NETWORK_EXPOSABLE_TYPES,
 };
 use estatetrace_core::{
-    evaluate_resource_network_acl, is_dev_or_payg_subscription, NetworkExposureResult, ServiceTagCatalog,
-    ServiceTagIndex,
+    evaluate_resource_network_acl, is_dev_or_payg_subscription, NetworkExposureResult,
+    ServiceTagCatalog, ServiceTagIndex, SubscriptionInfo,
 };
 use estatetrace_db as db;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::Path;
 use tracing::{info, warn};
 
@@ -55,8 +56,7 @@ pub async fn run_network_exposure_scan(
         "starting network exposure scan {scan_id} (all_tenant={all_accessible_in_tenant}, include_dev_and_payg={include_dev_and_payg})"
     );
 
-    let mut excluded_dev_payg = 0usize;
-    let sub_ids: Vec<String> = if all_accessible_in_tenant {
+    if all_accessible_in_tenant {
         // Refresh discovery so newly added subscriptions in the tenant are included.
         if let Ok((tenants, subs)) = discover_tenants_and_subscriptions().await {
             for t in &tenants {
@@ -66,23 +66,20 @@ pub async fn run_network_exposure_scan(
                 let _ = db::upsert_subscription(&state.pool, s).await;
             }
         }
-        let all_enabled: Vec<_> = db::list_subscriptions(&state.pool)
-            .await?
-            .into_iter()
-            .filter(|s| s.state.eq_ignore_ascii_case("enabled"))
-            .collect();
-        let mut kept = Vec::new();
-        for s in all_enabled {
-            if !include_dev_and_payg && is_dev_or_payg_subscription(&s) {
-                excluded_dev_payg += 1;
-                continue;
-            }
-            kept.push(s.id.0);
-        }
-        kept
+    }
+
+    let all_subs = db::list_subscriptions(&state.pool).await?;
+    let tracked_ids = if all_accessible_in_tenant {
+        Vec::new()
     } else {
         db::tracked_subscription_ids(&state.pool).await?
     };
+    let (sub_ids, excluded_dev_payg) = select_network_scan_subscriptions(
+        &all_subs,
+        &tracked_ids,
+        all_accessible_in_tenant,
+        include_dev_and_payg,
+    );
 
     if sub_ids.is_empty() {
         db::finish_scan_run(
@@ -156,21 +153,64 @@ pub async fn run_network_exposure_scan(
 }
 
 /// Re-evaluate stored latest network-exposable observations against current Known Networks & Service Tags
-/// without re-querying Azure.
+/// without re-querying Azure. Preserves the resource set of the existing network exposure findings so
+/// saving/deleting a Known Network never pulls excluded DEV/PAYG or out-of-scope subscriptions back in.
 pub async fn reevaluate_network_exposure(state: &AppState) -> Result<usize> {
+    let existing = db::list_network_exposure_findings(&state.pool).await?;
+    let existing_ids: HashSet<String> = existing.into_iter().map(|f| f.resource_id).collect();
     let latest = db::list_latest_resources(&state.pool).await?;
-    let network_obs: Vec<_> = latest
-        .into_iter()
-        .filter(|o| {
-            let lower = o.resource_type.to_ascii_lowercase();
-            NETWORK_EXPOSABLE_TYPES.iter().any(|t| *t == lower)
-        })
-        .collect();
+    let network_obs: Vec<_> = if !existing_ids.is_empty() {
+        latest
+            .into_iter()
+            .filter(|o| existing_ids.contains(&o.resource_id.0))
+            .collect()
+    } else {
+        let all_subs = db::list_subscriptions(&state.pool).await.unwrap_or_default();
+        let (allowed_subs, _) = select_network_scan_subscriptions(&all_subs, &[], true, false);
+        let allowed_set: HashSet<String> = allowed_subs.into_iter().collect();
+        latest
+            .into_iter()
+            .filter(|o| {
+                let lower = o.resource_type.to_ascii_lowercase();
+                NETWORK_EXPOSABLE_TYPES.iter().any(|t| *t == lower)
+                    && (allowed_set.is_empty() || allowed_set.contains(&o.subscription_id.0))
+            })
+            .collect()
+    };
     if network_obs.is_empty() {
         return Ok(0);
     }
     let results = evaluate_and_persist(state, &network_obs).await?;
     Ok(results.len())
+}
+
+/// Apply subscription selection and DEV/VS/PAYG exclusion consistently across both
+/// all-accessible and tracked-only scan modes.
+pub fn select_network_scan_subscriptions(
+    all_subs: &[SubscriptionInfo],
+    tracked_ids: &[String],
+    all_accessible_in_tenant: bool,
+    include_dev_and_payg: bool,
+) -> (Vec<String>, usize) {
+    let tracked_set: HashSet<&str> = tracked_ids.iter().map(|s| s.as_str()).collect();
+    let mut kept = Vec::new();
+    let mut excluded_dev_payg = 0usize;
+
+    for s in all_subs {
+        if all_accessible_in_tenant {
+            if !s.state.eq_ignore_ascii_case("enabled") {
+                continue;
+            }
+        } else if !tracked_set.contains(s.id.as_str()) {
+            continue;
+        }
+        if !include_dev_and_payg && is_dev_or_payg_subscription(s) {
+            excluded_dev_payg += 1;
+            continue;
+        }
+        kept.push(s.id.0.clone());
+    }
+    (kept, excluded_dev_payg)
 }
 
 async fn evaluate_and_persist(
@@ -190,4 +230,44 @@ async fn evaluate_and_persist(
 
     db::replace_network_exposure_findings(&state.pool, &results).await?;
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use estatetrace_core::{SubscriptionId, TenantId};
+    use serde_json::json;
+
+    fn sub(id: &str, name: &str, quota: Option<&str>) -> SubscriptionInfo {
+        SubscriptionInfo {
+            id: SubscriptionId::new(id),
+            tenant_id: TenantId::new("t-1"),
+            name: name.into(),
+            state: "Enabled".into(),
+            quota_id: quota.map(|s| s.into()),
+            tags: json!({}),
+            access_issue: None,
+            last_refresh: None,
+            metadata_read: true,
+        }
+    }
+
+    #[test]
+    fn tracked_only_still_excludes_dev_and_payg_by_default() {
+        let subs = vec![
+            sub("sub-prod", "Prod Core", Some("EnterpriseAgreement_2014-09-01")),
+            sub("sub-vs", "Visual Studio Enterprise", Some("MSDN_2014-09-01")),
+            sub("sub-payg", "Team Sandbox", Some("PayAsYouGo_2014-09-01")),
+        ];
+        let tracked = vec!["sub-prod".into(), "sub-vs".into(), "sub-payg".into()];
+
+        let (kept, excluded) = select_network_scan_subscriptions(&subs, &tracked, false, false);
+        assert_eq!(kept, vec!["sub-prod"]);
+        assert_eq!(excluded, 2);
+
+        let (kept_all, excluded_all) =
+            select_network_scan_subscriptions(&subs, &tracked, false, true);
+        assert_eq!(kept_all.len(), 3);
+        assert_eq!(excluded_all, 0);
+    }
 }

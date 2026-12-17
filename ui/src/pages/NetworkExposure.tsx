@@ -184,7 +184,6 @@ export default function NetworkExposure() {
           <input
             type="checkbox"
             checked={includeDevAndPayg}
-            disabled={trackedOnly}
             onChange={(e) => setIncludeDevAndPayg(e.target.checked)}
           />
           Include Visual Studio / Dev / Pay-As-You-Go

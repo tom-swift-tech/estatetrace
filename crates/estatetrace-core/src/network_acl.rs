@@ -760,25 +760,26 @@ fn extract_acl_rules(
         }
     }
 
-    // 3. App Service / Function App ipSecurityRestrictions (direct or from child config/web)
+    // 3. App Service / Function App ipSecurityRestrictions (prefer enriched child config/web over ARG siteConfig)
+    let mut app_service_surface = false;
+    let mut app_service_has_rules = false;
     for ptr in [
-        "/siteConfig/ipSecurityRestrictions",
         "/_estatetrace_child_acls/ipSecurityRestrictions",
+        "/siteConfig/ipSecurityRestrictions",
     ] {
         if let Some(arr) = props.pointer(ptr).and_then(|v| v.as_array()) {
             has_surface = true;
-            // App Service defaults to Allow unless restrictions are present or defaultAction is Deny
+            app_service_surface = true;
+            if !arr.is_empty() {
+                app_service_has_rules = true;
+            }
             if default_action.is_none() {
                 let da = props
-                    .pointer("/siteConfig/ipSecurityRestrictionsDefaultAction")
-                    .or_else(|| {
-                        props.pointer("/_estatetrace_child_acls/ipSecurityRestrictionsDefaultAction")
-                    })
+                    .pointer("/_estatetrace_child_acls/ipSecurityRestrictionsDefaultAction")
+                    .or_else(|| props.pointer("/siteConfig/ipSecurityRestrictionsDefaultAction"))
                     .and_then(|v| v.as_str());
                 if let Some(d) = da {
                     default_action = Some(d.to_string());
-                } else if !arr.is_empty() {
-                    default_action = Some("Deny".into());
                 }
             }
             for r in arr {
@@ -815,6 +816,14 @@ fn extract_acl_rules(
                 }
             }
         }
+    }
+    if app_service_surface && default_action.is_none() {
+        // App Service defaults to Allow when no restrictions and no explicit defaultAction are set.
+        default_action = Some(if app_service_has_rules {
+            "Deny".into()
+        } else {
+            "Allow".into()
+        });
     }
 
     // 4. Child firewall rules (Azure SQL, PostgreSQL, MySQL, Redis)
@@ -1216,6 +1225,27 @@ mod tests {
         assert!(is_dev_or_payg_subscription(&mk("Team Sub", Some("PayAsYouGo_2014-09-01"))));
         assert!(is_dev_or_payg_subscription(&mk("Dev/Test Workload", Some("EnterpriseDevTest_2014-09-01"))));
         assert!(!is_dev_or_payg_subscription(&mk("Prod Core Platform", Some("EnterpriseAgreement_2014-09-01"))));
+    }
+
+    #[test]
+    fn empty_app_service_restrictions_fail_unrestricted() {
+        let obs = sample_obs(
+            "Microsoft.Web/sites",
+            json!({
+                "publicNetworkAccess": "Enabled",
+                "_estatetrace_child_acls": {
+                    "ipSecurityRestrictions": []
+                }
+            }),
+        );
+        let res = evaluate_resource_network_acl(
+            &obs,
+            &known_corp(),
+            &ms_index(),
+            &NetworkEvalConfig::default(),
+        );
+        assert_eq!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+        assert_eq!(res.outcome, EvalOutcome::Fail);
     }
 
     #[test]

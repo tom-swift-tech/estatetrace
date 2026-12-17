@@ -54,7 +54,7 @@ impl Collector {
             .collect::<Vec<_>>()
             .join(", ");
         let query = format!(
-            "Resources | where tolower(type) in ({type_list}) | order by id asc | project id, name, type, location, resourceGroup, subscriptionId, tenantId, tags, properties"
+            "Resources | where tolower(type) in ({type_list}) | order by id asc | project id, name, type, location, resourceGroup, subscriptionId, tenantId, tags, properties, kind, sku, identity, plan, zones, managedBy, extendedLocation"
         );
 
         let now = Utc::now();
