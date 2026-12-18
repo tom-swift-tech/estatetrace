@@ -344,12 +344,16 @@ pub async fn findings_for_resource(pool: &SqlitePool, resource_id: &str) -> Resu
     Ok(rows.iter().map(map_finding).collect())
 }
 
-/// Start time of the newest finished scan (`complete` or `partial`), used to flag findings
-/// whose `last_evaluated_at` is older (stale: not re-evaluated by the last scan).
+/// Start time of the newest finished resource-graph scan (`complete` or `partial`), used to flag
+/// findings whose `last_evaluated_at` is older (stale: not re-evaluated by the last scan).
+/// Only `azure_resource_graph` runs count: pack evaluations happen in those runs, so a finished
+/// `azure_network_exposure` run must not become the cutoff (review M4, which made every
+/// finding stale after a network scan).
 pub async fn last_finished_scan_started_at(pool: &SqlitePool) -> Result<Option<DateTime<Utc>>> {
     let row: Option<(String,)> = sqlx::query_as(
         "SELECT started_at FROM scan_runs
-         WHERE finished_at IS NOT NULL AND completeness IN ('complete', 'partial')
+         WHERE source = 'azure_resource_graph'
+           AND finished_at IS NOT NULL AND completeness IN ('complete', 'partial')
          ORDER BY started_at DESC LIMIT 1",
     )
     .fetch_optional(pool)
