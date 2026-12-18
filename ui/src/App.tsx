@@ -18,7 +18,12 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      await ensureSession();
+      // A failed session must not leave the app on "Loading": api() fetches its own session.
+      try {
+        await ensureSession();
+      } catch {
+        /* the theme request below retries the session */
+      }
       try {
         const t = await api<{ css: string }>("/theme");
         setThemeCss(t.css || "");

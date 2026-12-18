@@ -1,24 +1,58 @@
 let sessionToken = "";
+// Shared while a /api/session request is pending, so concurrent callers make one request.
+let sessionInFlight: Promise<string> | null = null;
 
-export async function ensureSession() {
-  if (sessionToken) return sessionToken;
-  const res = await fetch("/api/session");
-  const data = await res.json();
-  sessionToken = data.token;
-  return sessionToken;
+/**
+ * Returns the cached session token, fetching it once if needed. Throws on a
+ * non-OK response or a body without a token, so the header is never "undefined".
+ */
+export function ensureSession(): Promise<string> {
+  if (sessionToken) return Promise.resolve(sessionToken);
+  if (!sessionInFlight) {
+    sessionInFlight = (async () => {
+      try {
+        const res = await fetch("/api/session");
+        if (!res.ok) throw new Error(`session: ${res.status} ${res.statusText}`);
+        const data = await res.json();
+        if (typeof data?.token !== "string" || data.token === "") {
+          throw new Error("session: response has no token");
+        }
+        sessionToken = data.token;
+        return sessionToken;
+      } finally {
+        sessionInFlight = null;
+      }
+    })();
+  }
+  return sessionInFlight;
+}
+
+/**
+ * Every API call goes through here. A 401 means the server restarted and the
+ * cached token is stale: drop it and retry once with a fresh session.
+ * Safe to resend: the 401 is rejected before the handler runs.
+ */
+async function sendWithSession(path: string, init: RequestInit): Promise<Response> {
+  const attempt = async () => {
+    const token = await ensureSession();
+    const headers = new Headers(init.headers);
+    headers.set("x-session-token", token);
+    if (init.body && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+    return fetch(`/api${path}`, { ...init, headers });
+  };
+  const res = await attempt();
+  if (res.status !== 401) return res;
+  sessionToken = "";
+  return attempt();
 }
 
 export async function api<T = unknown>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
-  await ensureSession();
-  const headers = new Headers(init.headers);
-  headers.set("x-session-token", sessionToken);
-  if (init.body && !headers.has("content-type")) {
-    headers.set("content-type", "application/json");
-  }
-  const res = await fetch(`/api${path}`, { ...init, headers });
+  const res = await sendWithSession(path, init);
   if (!res.ok) {
     throw new Error(`${res.status} ${res.statusText}`);
   }
@@ -33,13 +67,7 @@ export async function apiBlob(
   path: string,
   init: RequestInit = {},
 ): Promise<Blob> {
-  await ensureSession();
-  const headers = new Headers(init.headers);
-  headers.set("x-session-token", sessionToken);
-  if (init.body && !headers.has("content-type")) {
-    headers.set("content-type", "application/json");
-  }
-  const res = await fetch(`/api${path}`, { ...init, headers });
+  const res = await sendWithSession(path, init);
   if (!res.ok) {
     throw new Error(`${res.status} ${res.statusText}`);
   }
@@ -393,13 +421,8 @@ export interface InboxGroup {
 
 /** POST that surfaces the server's `{error}` message (e.g. a 400 for a bad regex). */
 async function postWithError<T>(path: string, body: unknown): Promise<T> {
-  await ensureSession();
-  const res = await fetch(`/api${path}`, {
+  const res = await sendWithSession(path, {
     method: "POST",
-    headers: {
-      "x-session-token": sessionToken,
-      "content-type": "application/json",
-    },
     body: JSON.stringify(body),
   });
   const ct = res.headers.get("content-type") || "";
@@ -456,13 +479,8 @@ export async function compilePack(body: {
   check_map: string;
   settings?: string;
 }): Promise<CompilePackResult> {
-  await ensureSession();
-  const res = await fetch("/api/packs/compile", {
+  const res = await sendWithSession("/packs/compile", {
     method: "POST",
-    headers: {
-      "x-session-token": sessionToken,
-      "content-type": "application/json",
-    },
     body: JSON.stringify(body),
   });
   const ct = res.headers.get("content-type") || "";
