@@ -513,7 +513,7 @@ export default function NetworkExposure() {
               <td>
                 <Link to={`/resources/${encodeURIComponent(f.resource_id)}`}>{f.name}</Link>
                 <div className="muted">{f.resource_type}</div>
-                <div className="muted">{f.subscription_name || "Unknown subscription"}</div>
+                <div className="muted">{f.subscription_name || f.subscription_id}</div>
               </td>
               <td>
                 <span className={`badge ${f.outcome}`}>{f.verdict}</span>

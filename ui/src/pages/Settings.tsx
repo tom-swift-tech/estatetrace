@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useSubscriptionLabel } from "../subscriptions";
 import {
   api,
   ClassificationQuality,
@@ -57,12 +58,15 @@ function formatMap(m?: Record<string, string> | null): string {
   return m ? Object.entries(m).map(([k, v]) => `${k}=${v}`).join("\n") : "";
 }
 
-function ruleSummary(r: ClassificationRule): string {
+function ruleSummary(
+  r: ClassificationRule,
+  subscriptionLabel: (id: string | null | undefined) => string,
+): string {
   switch (r.kind) {
     case "subscription":
-      return `subscription ${r.subscription_id ?? "?"}`;
+      return `subscription ${subscriptionLabel(r.subscription_id)}`;
     case "resource_group":
-      return `RG ${r.resource_group ?? "?"}${r.subscription_id ? ` in ${r.subscription_id}` : ""}`;
+      return `RG ${r.resource_group ?? "?"}${r.subscription_id ? ` in ${subscriptionLabel(r.subscription_id)}` : ""}`;
     case "subscription_name_pattern":
       return `name ~ ${r.pattern ?? "?"}`;
     case "name_token":
@@ -88,6 +92,7 @@ function envFromValue(r: ClassificationRule): boolean {
 }
 
 function ClassificationSettings({ onMessage }: { onMessage: (m: string) => void }) {
+  const subscriptionLabel = useSubscriptionLabel();
   const [rules, setRules] = useState<ClassificationRule[]>([]);
   const [drafts, setDrafts] = useState<ClassificationRule[]>([]);
   const [form, setForm] = useState<ClassificationRule>(emptyRule());
@@ -184,7 +189,7 @@ function ClassificationSettings({ onMessage }: { onMessage: (m: string) => void 
                     <div className="muted">{r.kind}</div>
                   </td>
                   <td>
-                    {ruleSummary(r)}
+                    {ruleSummary(r, subscriptionLabel)}
                     {r.segment_map && <div className="muted">{formatMap(r.segment_map).replace(/\n/g, ", ")}</div>}
                   </td>
                   <td>{envFromValue(r) ? "from value" : r.environment}</td>
@@ -235,7 +240,7 @@ function ClassificationSettings({ onMessage }: { onMessage: (m: string) => void 
                   <tr key={r.id}>
                     <td>{r.priority}</td>
                     <td>{r.id}</td>
-                    <td>{ruleSummary(r)}</td>
+                    <td>{ruleSummary(r, subscriptionLabel)}</td>
                     <td>{envFromValue(r) ? "from value" : r.environment}</td>
                     <td>
                       <button className="secondary" onClick={() => edit(r)}>

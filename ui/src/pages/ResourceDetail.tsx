@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
+import { useSubscriptionLabel } from "../subscriptions";
 import {
   api,
   apiBlob,
@@ -28,10 +29,13 @@ function armScope(resourceId: string): { sub: string; rg: string } {
   return { sub: segs[1], rg };
 }
 
-function describeScope(x: ExceptionRecord): string {
+function describeScope(
+  x: ExceptionRecord,
+  subscriptionLabel: (id: string | null | undefined) => string,
+): string {
   if (x.resource_id) return "this resource";
   if (x.resource_group) return `resource group ${x.resource_group}`;
-  return `subscription ${x.subscription_id}`;
+  return `subscription ${subscriptionLabel(x.subscription_id)}`;
 }
 
 function isExpired(x: ExceptionRecord): boolean {
@@ -160,6 +164,7 @@ function DiffTable({ change }: { change: TimelineChange }) {
 
 export default function ResourceDetail() {
   const loc = useLocation();
+  const subscriptionLabel = useSubscriptionLabel();
   const id = decodeURIComponent(loc.pathname.replace(/^\/resources\//, ""));
   const [data, setData] = useState<ResourceTimeline | null>(null);
   const [error, setError] = useState("");
@@ -414,7 +419,7 @@ export default function ResourceDetail() {
         </form>
         {(data.exceptions || []).map((x) => (
           <div key={x.id} className="muted">
-            {x.control_id} · {describeScope(x)}: {x.reason || "—"}
+            {x.control_id} · {describeScope(x, subscriptionLabel)}: {x.reason || "—"}
             {x.ticket_ref ? ` · ${x.ticket_ref}` : ""}
             {x.expires_at ? ` · expires ${x.expires_at}` : " · no expiry"}
             {isExpired(x) ? " · expired" : ""}
