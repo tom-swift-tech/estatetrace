@@ -1786,6 +1786,99 @@ pub async fn list_network_exposure_findings(pool: &SqlitePool) -> Result<Vec<Net
         .collect())
 }
 
+#[derive(Debug, Default)]
+pub struct NetworkExposureFilter {
+    pub outcome: Option<String>,
+    pub verdict: Option<String>,
+    pub subscription_id: Option<String>,
+    pub resource_type: Option<String>,
+    pub search: Option<String>,
+}
+
+const NETWORK_EXPOSURE_FILTERS: &str = r#"
+    WHERE (?1 IS NULL OR n.outcome = ?1)
+      AND (?2 IS NULL OR n.verdict = ?2)
+      AND (?3 IS NULL OR n.subscription_id = ?3 COLLATE NOCASE)
+      AND (?4 IS NULL OR n.resource_type = ?4 COLLATE NOCASE)
+      AND (
+          ?5 IS NULL
+          OR n.name LIKE ?5 ESCAPE '\'
+          OR n.resource_type LIKE ?5 ESCAPE '\'
+          OR n.subscription_id LIKE ?5 ESCAPE '\'
+          OR s.name LIKE ?5 ESCAPE '\'
+          OR n.result_json LIKE ?5 ESCAPE '\'
+      )
+"#;
+
+fn network_exposure_search_pattern(search: Option<&str>) -> Option<String> {
+    search.filter(|value| !value.is_empty()).map(|value| {
+        let escaped = value.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{escaped}%")
+    })
+}
+
+pub async fn count_network_exposure_findings(
+    pool: &SqlitePool,
+    filters: &NetworkExposureFilter,
+) -> Result<i64> {
+    let search = network_exposure_search_pattern(filters.search.as_deref());
+    let sql = format!(
+        "SELECT COUNT(*) FROM network_exposure_findings n
+         LEFT JOIN subscriptions s ON s.id = n.subscription_id COLLATE NOCASE
+         {NETWORK_EXPOSURE_FILTERS}"
+    );
+    let query = sqlx::query_scalar::<_, i64>(&sql)
+    .bind(filters.outcome.as_deref())
+    .bind(filters.verdict.as_deref())
+    .bind(filters.subscription_id.as_deref())
+    .bind(filters.resource_type.as_deref())
+    .bind(search.as_deref());
+    Ok(query.fetch_one(pool).await?)
+}
+
+pub async fn list_network_exposure_findings_page(
+    pool: &SqlitePool,
+    filters: &NetworkExposureFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<NetworkExposureResult>> {
+    let search = network_exposure_search_pattern(filters.search.as_deref());
+    let sql = format!(
+        "SELECT n.result_json, s.name
+         FROM network_exposure_findings n
+         LEFT JOIN subscriptions s ON s.id = n.subscription_id COLLATE NOCASE
+         {NETWORK_EXPOSURE_FILTERS}
+         ORDER BY n.outcome ASC, n.name ASC, n.resource_id ASC
+         LIMIT ?6 OFFSET ?7"
+    );
+    let query = sqlx::query_as::<_, (String, Option<String>)>(&sql)
+        .bind(filters.outcome.as_deref())
+        .bind(filters.verdict.as_deref())
+        .bind(filters.subscription_id.as_deref())
+        .bind(filters.resource_type.as_deref())
+        .bind(search.as_deref())
+        .bind(limit)
+        .bind(offset);
+    let rows = query.fetch_all(pool).await?;
+    let findings = rows
+        .into_iter()
+        .map(|(json_s, subscription_name)| {
+            let mut finding = serde_json::from_str::<NetworkExposureResult>(&json_s)?;
+            finding.subscription_name = subscription_name;
+            Ok(finding)
+        })
+        .collect::<std::result::Result<Vec<NetworkExposureResult>, serde_json::Error>>()?;
+    Ok(findings)
+}
+
+pub async fn network_exposure_summary(pool: &SqlitePool) -> Result<Vec<(String, String, i64)>> {
+    Ok(sqlx::query_as(
+        "SELECT outcome, verdict, COUNT(*) FROM network_exposure_findings GROUP BY outcome, verdict",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Insert a scoped exception (spec §4.5). The table's CHECK rejects a row with neither
 /// `resource_id` nor `subscription_id`.
 pub async fn insert_exception(pool: &SqlitePool, ex: &ExceptionRecord) -> Result<()> {

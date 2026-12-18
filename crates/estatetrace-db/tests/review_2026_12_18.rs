@@ -225,6 +225,7 @@ fn net_result(resource_id: &str, subscription_id: &str) -> NetworkExposureResult
     NetworkExposureResult {
         resource_id: resource_id.into(),
         subscription_id: subscription_id.into(),
+        subscription_name: None,
         tenant_id: "t".into(),
         resource_type: "microsoft.storage/storageaccounts".into(),
         name: resource_id.into(),

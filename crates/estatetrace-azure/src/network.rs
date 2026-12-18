@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const ARG_SUB_BATCH: usize = 500;
-const ARG_PAGE_SIZE: usize = 1000;
+const ARG_PAGE_SIZE: usize = 100;
 
 pub const NETWORK_EXPOSABLE_TYPES: &[&str] = &[
     "microsoft.storage/storageaccounts",

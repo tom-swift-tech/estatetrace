@@ -233,6 +233,8 @@ pub struct AclEntryResult {
 pub struct NetworkExposureResult {
     pub resource_id: String,
     pub subscription_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_name: Option<String>,
     pub tenant_id: String,
     pub resource_type: String,
     pub name: String,
@@ -658,6 +660,7 @@ fn build_result(
     NetworkExposureResult {
         resource_id: obs.resource_id.0.clone(),
         subscription_id: obs.subscription_id.0.clone(),
+        subscription_name: None,
         tenant_id: obs.tenant_id.0.clone(),
         resource_type: obs.resource_type.clone(),
         name: obs.name.clone(),

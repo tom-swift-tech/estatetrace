@@ -3117,7 +3117,14 @@ struct ExposureQuery {
     outcome: Option<String>,
     subscription_id: Option<String>,
     resource_type: Option<String>,
+    search: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
 }
+
+const DEFAULT_EXPOSURE_PAGE_SIZE: u32 = 100;
+const MAX_EXPOSURE_PAGE_SIZE: u32 = 200;
+const MAX_EXPOSURE_SEARCH_CHARS: usize = 128;
 
 async fn get_network_exposure(
     State(state): State<AppState>,
@@ -3125,12 +3132,49 @@ async fn get_network_exposure(
     Query(q): Query<ExposureQuery>,
 ) -> Result<Json<Value>, StatusCode> {
     require_session(&state, &headers)?;
-    let all = db::list_network_exposure_findings(&state.pool)
+
+    let search = q
+        .search
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if search
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > MAX_EXPOSURE_SEARCH_CHARS)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let page = q.page.unwrap_or(0);
+    let page_size = q
+        .page_size
+        .unwrap_or(DEFAULT_EXPOSURE_PAGE_SIZE)
+        .clamp(1, MAX_EXPOSURE_PAGE_SIZE);
+    let offset = i64::from(page) * i64::from(page_size);
+    let filters = db::NetworkExposureFilter {
+        verdict: q.verdict,
+        outcome: q.outcome,
+        subscription_id: q.subscription_id,
+        resource_type: q.resource_type,
+        search,
+    };
+
+    let total = db::count_network_exposure_findings(&state.pool, &filters)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let findings = db::list_network_exposure_findings_page(
+        &state.pool,
+        &filters,
+        i64::from(page_size),
+        offset,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let summary_rows = db::network_exposure_summary(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut summary = json!({
-        "total": all.len(),
+        "total": 0,
         "fail": 0,
         "pass": 0,
         "unknown": 0,
@@ -3142,46 +3186,12 @@ async fn get_network_exposure(
         "public_disabled": 0,
         "unreadable": 0,
     });
-    if let Some(m) = summary.as_object_mut() {
-        for r in &all {
-            let ok = r.outcome.as_str();
-            let vk = r.verdict.as_str();
-            if let Some(v) = m.get_mut(ok).and_then(|x| x.as_u64()) {
-                m.insert(ok.into(), json!(v + 1));
-            }
-            if let Some(v) = m.get_mut(vk).and_then(|x| x.as_u64()) {
-                m.insert(vk.into(), json!(v + 1));
-            }
-        }
+    for (outcome, verdict, count) in summary_rows {
+        let count = count.max(0) as u64;
+        add_network_summary_count(&mut summary, "total", count);
+        add_network_summary_count(&mut summary, &outcome, count);
+        add_network_summary_count(&mut summary, &verdict, count);
     }
-
-    let findings: Vec<_> = all
-        .into_iter()
-        .filter(|r| {
-            q.verdict
-                .as_deref()
-                .map(|v| r.verdict.as_str() == v)
-                .unwrap_or(true)
-        })
-        .filter(|r| {
-            q.outcome
-                .as_deref()
-                .map(|o| r.outcome.as_str() == o)
-                .unwrap_or(true)
-        })
-        .filter(|r| {
-            q.subscription_id
-                .as_deref()
-                .map(|s| r.subscription_id.eq_ignore_ascii_case(s))
-                .unwrap_or(true)
-        })
-        .filter(|r| {
-            q.resource_type
-                .as_deref()
-                .map(|t| r.resource_type.eq_ignore_ascii_case(t))
-                .unwrap_or(true)
-        })
-        .collect();
 
     let cat = network::load_service_tags(&state.profile);
     let idx = ServiceTagIndex::from_catalog(&cat);
@@ -3192,6 +3202,11 @@ async fn get_network_exposure(
     Ok(Json(json!({
         "summary": summary,
         "findings": findings,
+        "pagination": {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+        },
         "known_networks": known_networks,
         "service_tags": {
             "refreshed_at": cat.refreshed_at,
@@ -3201,6 +3216,13 @@ async fn get_network_exposure(
         },
         "network_eval": state.settings.read().await.network_eval,
     })))
+}
+
+fn add_network_summary_count(summary: &mut Value, key: &str, count: u64) {
+    if let Some(object) = summary.as_object_mut() {
+        let current = object.get(key).and_then(Value::as_u64).unwrap_or_default();
+        object.insert(key.to_string(), json!(current + count));
+    }
 }
 
 fn sanitize_filename_part(s: &str) -> String {

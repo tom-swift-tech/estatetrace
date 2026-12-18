@@ -442,6 +442,7 @@ mod scan_fix_tests {
         NetworkExposureResult {
             resource_id: resource_id.into(),
             subscription_id: sub.into(),
+            subscription_name: None,
             tenant_id: "t-1".into(),
             resource_type: "microsoft.storage/storageaccounts".into(),
             name: resource_id.into(),
@@ -655,6 +656,7 @@ mod access_gap_tests {
         NetworkExposureResult {
             resource_id: obs().resource_id.0,
             subscription_id: "sub-g".into(),
+            subscription_name: None,
             tenant_id: "t-1".into(),
             resource_type: "microsoft.storage/storageaccounts".into(),
             name: "g".into(),
