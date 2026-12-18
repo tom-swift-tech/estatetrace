@@ -266,3 +266,111 @@ fn l11_modify_tag_with_when_clause_is_unsupported() {
     );
     assert!(!export(&q).supported);
 }
+
+/// Follow-up 1: an export that encodes only part of a control must be unsupported.
+#[test]
+fn partial_encoding_audit_modify_dine_are_unsupported() {
+    let yaml = r#"
+schema_version: 1
+id: PART
+name: Part
+revision: "1"
+controls:
+  - id: MULTI-LEAF
+    source: { document: "Std", revision: "1", clause: "1" }
+    owner: Sec
+    severity: high
+    check: { all_of: [ { field: tags.Env, operator: exists }, { field: tags.Owner, operator: exists } ] }
+    azure_remediation: { effect: audit }
+  - id: MULTI-TARGET
+    source: { document: "Std", revision: "1", clause: "2" }
+    owner: Sec
+    severity: high
+    targets:
+      - resource_type: "Microsoft.Storage/storageAccounts"
+        check: { field: tags.Env, operator: exists }
+      - resource_type: "Microsoft.KeyVault/vaults"
+        check: { field: tags.Env, operator: exists }
+    azure_remediation: { effect: audit }
+  - id: FILTERED
+    source: { document: "Std", revision: "1", clause: "3" }
+    owner: Sec
+    severity: high
+    targets:
+      - resource_type: "Microsoft.Storage/storageAccounts"
+        filter: { field: location, operator: equals, value: westeurope }
+        check: { field: tags.Env, operator: exists }
+    azure_remediation: { effect: audit }
+  - id: MODIFY-MULTI
+    source: { document: "Std", revision: "1", clause: "4" }
+    owner: Sec
+    severity: high
+    check: { all_of: [ { field: tags.Env, operator: exists }, { field: tags.Owner, operator: exists } ] }
+    azure_remediation: { effect: modify, inherit_from: resource_group }
+  - id: DINE-MULTI
+    source: { document: "Std", revision: "1", clause: "5" }
+    owner: Sec
+    severity: high
+    targets:
+      - resource_type: "Microsoft.Storage/storageAccounts"
+        check: { field: properties.diagnosticsWorkspace, operator: nonempty }
+      - resource_type: "Microsoft.KeyVault/vaults"
+        check: { field: properties.diagnosticsWorkspace, operator: nonempty }
+    azure_remediation: { effect: deployIfNotExists }
+"#;
+    let p = parse_pack_yaml(yaml).unwrap();
+    for id in ["MULTI-LEAF", "MULTI-TARGET", "FILTERED", "MODIFY-MULTI", "DINE-MULTI"] {
+        let e = suggest_and_preview(&p, id, &[], &[], "/subscriptions/s1").unwrap();
+        assert!(!e.supported, "{id} should be unsupported");
+        assert!(!e.reason.is_empty(), "{id}");
+        assert!(e.bicep.is_empty(), "{id}");
+    }
+}
+
+/// Follow-up 2: every generated resource name (prefix + fragment + suffix) is at most 64
+/// characters, and long ids that differ only at the end still get distinct names.
+#[test]
+fn full_generated_names_fit_64_chars_and_stay_distinct() {
+    let long_a = format!("{}A", "x".repeat(63));
+    let long_b = format!("{}B", "x".repeat(63));
+    let dine_yaml = r#"
+schema_version: 1
+id: D
+name: D
+revision: "1"
+controls:
+  - id: LOG
+    source: { document: "Std", revision: "1", clause: "1" }
+    owner: Sec
+    severity: high
+    targets:
+      - resource_type: "Microsoft.Storage/storageAccounts"
+        check: { field: properties.diagnosticsWorkspace, operator: nonempty }
+    azure_remediation: { effect: deployIfNotExists }
+"#;
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for id in [&long_a, &long_b] {
+        let mut all = Vec::new();
+        let mut packs = vec![
+            pack("{ field: tags.Env, operator: exists }", "{ effect: audit }"),
+            pack("{ field: tags.Env, operator: exists }", "{ effect: modify, inherit_from: subscription }"),
+            pack("{ field: tags.Env, operator: exists }", "{ effect: modify, inherit_from: resource_group }"),
+            parse_pack_yaml(dine_yaml).unwrap(),
+        ];
+        for p in packs.iter_mut() {
+            p.controls[0].id = id.clone();
+            let e = suggest_and_preview(p, id, &[], &[], "/subscriptions/s").unwrap();
+            assert!(e.supported, "{}", e.reason);
+            for line in e.bicep.lines() {
+                if let Some(rest) = line.trim_start().strip_prefix("name: 'estatetrace-") {
+                    let name = format!("estatetrace-{}", &rest[..rest.find('\'').unwrap()]);
+                    assert!(name.len() <= 64, "{name} is {} chars", name.len());
+                    all.push(name);
+                }
+            }
+        }
+        names.push(all);
+    }
+    assert!(!names[0].is_empty());
+    assert!(names[0].iter().zip(&names[1]).all(|(a, b)| a != b), "names collide");
+}

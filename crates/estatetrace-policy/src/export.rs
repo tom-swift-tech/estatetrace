@@ -1,4 +1,4 @@
-use crate::pack::{is_safe_tag_name, AzureRemediation, Control, Operator, PolicyPack};
+use crate::pack::{is_safe_tag_name, AzureRemediation, Control, Leaf, Operator, PolicyPack};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -126,12 +126,15 @@ fn bicep_comment(s: &str) -> String {
         .collect()
 }
 
-/// A deterministic resource-name fragment: lowercase `[a-z0-9-]` only, at most 64 characters.
+/// A deterministic resource-name fragment: lowercase `[a-z0-9-]` only, at most 41 characters.
+/// Azure caps policy definition and assignment names at 64: the fixed `estatetrace-` prefix
+/// (12) plus the longest suffix `-modify-tag` (11) leave 41 for the fragment, so every
+/// generated name fits whatever the id.
 /// `_` becomes `-` and ASCII letters are lowercased (the long-standing export naming, so
 /// ordinary ids keep their exact output). An id holding any other character, or one that is
 /// truncated, gets a hash suffix of the original so that two distinct ids cannot collide.
 fn policy_resource_name(s: &str) -> String {
-    const MAX: usize = 64;
+    const MAX: usize = 41;
     let mut changed = false;
     let mapped: String = s
         .chars()
@@ -169,14 +172,28 @@ fn verified_field_expr(field: &str) -> Option<String> {
     matches!(field, "type" | "location" | "name" | "kind").then(|| field.to_string())
 }
 
+/// The control's one target and one leaf. An export renders a single condition, so a control
+/// with several targets, several leaves (`all_of`) or a target filter would be encoded only in
+/// part; those are not exportable rather than silently truncated.
+fn single_check(control: &Control) -> Result<&Leaf, String> {
+    let targets = control.effective_targets();
+    let [target] = targets.as_slice() else {
+        return Err("control has several targets; export encodes a single check".to_string());
+    };
+    if target.filter.is_some() {
+        return Err("control has a target filter that the export cannot encode".to_string());
+    }
+    match target.check.leaves() {
+        [leaf] => Ok(leaf),
+        [] => Err("control has no check to export".to_string()),
+        _ => Err("control has several checks (all_of); export encodes a single check".to_string()),
+    }
+}
+
 /// The `if` condition for an audit export, or the reason it cannot be exported faithfully.
 /// Only `in`, `equals` and `exists` map to a verified Azure Policy condition (H2).
 fn audit_condition(control: &Control) -> Result<String, String> {
-    let targets = control.effective_targets();
-    let leaf = targets
-        .first()
-        .and_then(|t| t.check.leaves().first())
-        .ok_or_else(|| "control has no check to export".to_string())?;
+    let leaf = single_check(control)?;
     if !matches!(leaf.operator, Operator::In | Operator::Equals | Operator::Exists) {
         return Err(format!(
             "operator '{}' has no verified Azure Policy mapping; only in, equals and exists are exported",
@@ -247,6 +264,9 @@ fn build_export(
                 .primary_field()
                 .is_some_and(|f| f.starts_with("tags.")) =>
         {
+            if let Err(reason) = single_check(control) {
+                return unsupported("modify", reason, control, pack);
+            }
             let tag_name = control
                 .primary_field()
                 .unwrap_or_default()
@@ -318,8 +338,18 @@ fn build_export(
         "deployIfNotExists" => {
             // No default target type: a kind-only or `*` target has no single resource type
             // to attach diagnostics to, so it is not exported.
-            let target_type = control
-                .effective_targets()
+            // The diagnostics definition names one resource type, so a multi-target control
+            // (or one with a target filter) would be encoded only in part.
+            let targets = control.effective_targets();
+            if targets.len() > 1 || targets.iter().any(|t| t.filter.is_some()) {
+                return unsupported(
+                    "deployIfNotExists",
+                    "deployIfNotExists export supports one unfiltered target".into(),
+                    control,
+                    pack,
+                );
+            }
+            let target_type = targets
                 .iter()
                 .find_map(|t| t.resource_type.filter(|rt| *rt != "*"))
                 .map(str::to_string);
@@ -782,7 +812,9 @@ controls:
         assert_ne!(a, policy_resource_name("A-B"));
         assert_eq!(a, policy_resource_name("A.B"));
         let long = policy_resource_name(&"x".repeat(100));
-        assert_eq!(long.len(), 64);
+        assert_eq!(long.len(), 41);
+        // prefix + fragment + longest suffix stays within Azure's 64-character name limit
+        assert!(format!("estatetrace-{long}-modify-tag").len() <= 64);
         assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 }
