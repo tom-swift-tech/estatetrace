@@ -13,7 +13,6 @@ import NetworkExposure from "./pages/NetworkExposure";
 import Settings from "./pages/Settings";
 
 export default function App() {
-  const [themeCss, setThemeCss] = useState("");
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
@@ -25,8 +24,12 @@ export default function App() {
         /* the theme request below retries the session */
       }
       try {
-        const t = await api<{ css: string }>("/theme");
-        setThemeCss(t.css || "");
+        // Apply the server-validated custom properties through CSSOM: the CSP has no
+        // 'unsafe-inline', so a <style> element would be blocked.
+        const t = await api<{ vars?: Record<string, string> }>("/theme");
+        for (const [name, value] of Object.entries(t.vars ?? {})) {
+          if (name.startsWith("--et-")) document.documentElement.style.setProperty(name, value);
+        }
       } catch {
         /* disconnected theme ok */
       }
@@ -38,7 +41,6 @@ export default function App() {
 
   return (
     <div className="shell">
-      <style>{themeCss}</style>
       <aside className="sidebar">
         <div className="brand">EstateTrace</div>
         <nav className="nav">

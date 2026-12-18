@@ -73,20 +73,34 @@ fn safe_color<'a>(val: Option<&'a str>, default: &'a str) -> &'a str {
     }
 }
 
+/// The theme's CSS custom properties, each value validated by `is_safe_css_color` (unsafe or
+/// missing values fall back to the neutral defaults). The UI applies these through CSSOM
+/// (`style.setProperty`) because the CSP has no 'unsafe-inline' for a <style> element.
+pub fn theme_vars(theme: &ThemeDoc) -> Vec<(&'static str, String)> {
+    vec![
+        ("--et-header", safe_color(theme.header.as_deref(), "#1f2933").to_string()),
+        ("--et-sidebar", safe_color(theme.sidebar.as_deref(), "#243b53").to_string()),
+        ("--et-canvas", safe_color(theme.canvas.as_deref(), "#f5f7fa").to_string()),
+        ("--et-accent", safe_color(theme.accent.as_deref(), "#0b6e4f").to_string()),
+    ]
+}
+
 pub fn theme_css(theme: &ThemeDoc) -> String {
-    format!(
-        ":root {{\n  --et-header: {};\n  --et-sidebar: {};\n  --et-canvas: {};\n  --et-accent: {};\n}}\n",
-        safe_color(theme.header.as_deref(), "#1f2933"),
-        safe_color(theme.sidebar.as_deref(), "#243b53"),
-        safe_color(theme.canvas.as_deref(), "#f5f7fa"),
-        safe_color(theme.accent.as_deref(), "#0b6e4f"),
-    )
+    let body: String = theme_vars(theme)
+        .iter()
+        .map(|(k, v)| format!("  {k}: {v};\n"))
+        .collect();
+    format!(":root {{\n{body}}}\n")
 }
 
 pub fn theme_preview_payload(theme: &ThemeDoc) -> Value {
     json!({
         "theme": theme,
         "css": theme_css(theme),
+        "vars": theme_vars(theme)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v)))
+            .collect::<serde_json::Map<String, Value>>(),
         "preview": {
             "table_row": "sample production change",
             "nav_selection": "Change inbox",
@@ -94,4 +108,25 @@ pub fn theme_preview_payload(theme: &ThemeDoc) -> Value {
         },
         "compliance_colors_preserved": true
     })
+}
+#[cfg(test)]
+mod theme_vars_tests {
+    use super::*;
+
+    // CSP (no 'unsafe-inline') blocks a <style> element, so the UI applies the theme as CSS
+    // custom properties through CSSOM. The payload must carry them, already validated.
+    #[test]
+    fn payload_carries_validated_css_vars() {
+        let theme: ThemeDoc = serde_json::from_value(json!({
+            "header": "#112233",
+            "sidebar": "red; } body { display: none",
+        }))
+        .unwrap();
+        let payload = theme_preview_payload(&theme);
+        let vars = payload["vars"].as_object().expect("vars object");
+        assert_eq!(vars["--et-header"], "#112233");
+        assert_eq!(vars["--et-sidebar"], "#243b53", "unsafe value falls back to the default");
+        assert_eq!(vars.len(), 4);
+        assert!(vars.keys().all(|k| k.starts_with("--et-")));
+    }
 }

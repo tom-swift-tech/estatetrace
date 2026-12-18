@@ -29,6 +29,10 @@ enum Commands {
         bind: String,
         #[arg(long)]
         open: bool,
+        /// Serve from this profile directory instead of the per-user default (for trials and
+        /// smoke tests that must not migrate the operator's real profile).
+        #[arg(long)]
+        profile: Option<std::path::PathBuf>,
     },
     /// Run a manual inventory scan using the shared collector.
     Scan,
@@ -65,15 +69,23 @@ async fn main() -> Result<()> {
     match cli.command.unwrap_or(Commands::Serve {
         bind: "127.0.0.1:8787".into(),
         open: true,
+        profile: None,
     }) {
-        Commands::Serve { bind, open } => {
+        Commands::Serve {
+            bind,
+            open,
+            profile,
+        } => {
             let addr: SocketAddr = bind.parse()?;
             if !addr.ip().is_loopback() {
                 anyhow::bail!(
                     "EstateTrace local MVP must bind to loopback only (127.0.0.1 or ::1); got {addr}"
                 );
             }
-            let mut state = AppState::bootstrap().await?;
+            let mut state = match profile {
+                Some(dir) => AppState::bootstrap_in(dir).await?,
+                None => AppState::bootstrap().await?,
+            };
             state.bind_port = Some(addr.port());
             scheduler::start(state.clone());
             let app = api::router(state.clone());
