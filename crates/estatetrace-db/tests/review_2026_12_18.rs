@@ -412,3 +412,20 @@ async fn saving_the_active_revision_again_closes_nothing() {
     assert_eq!(reason, None);
     assert_eq!(active_revisions(&pool).await, vec!["1".to_string()]);
 }
+
+// Re-importing the active revision without activation must not switch it off silently:
+// deactivation goes through its own path, which closes the pack's findings.
+#[tokio::test]
+async fn saving_the_active_revision_unactivated_keeps_it_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("reimport.db")).await.unwrap();
+    let content = pack_content();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), true, &content).await.unwrap();
+    open_interval(&pool, "fi-r1", "1").await;
+
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), false, &content).await.unwrap();
+
+    assert_eq!(active_revisions(&pool).await, vec!["1".to_string()]);
+    let (closed_at, _) = interval_state(&pool, "fi-r1").await;
+    assert!(closed_at.is_none(), "open interval of the still-active revision must stay open");
+}

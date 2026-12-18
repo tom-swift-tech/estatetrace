@@ -1032,7 +1032,9 @@ async fn upsert_pack_revision(
          ON CONFLICT(id, revision) DO UPDATE SET
            name=excluded.name,
            owner=excluded.owner,
-           activated=excluded.activated,
+           -- A save never deactivates: re-importing the active revision with activated=0 keeps it
+           -- active. Deactivation has its own path, which also closes the pack's findings.
+           activated=MAX(policy_packs.activated, excluded.activated),
            reviewed_by=excluded.reviewed_by,
            content_json=excluded.content_json",
     )
