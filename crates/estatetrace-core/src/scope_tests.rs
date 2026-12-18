@@ -126,4 +126,40 @@ mod tests {
         assert!(subs[0].quota_id.is_none());
         assert_eq!(subs[0].tags, json!({}));
     }
+
+    #[test]
+    fn ac_l5a_tag_key_matches_case_insensitively() {
+        let mut s = sub("sub-1", "Plain", "tenant-a");
+        s.tags = json!({ "environment": "Prod" });
+        let with_value = ExclusionFilter {
+            name_contains: None,
+            tag_key: Some("Environment".into()),
+            tag_value: Some("prod".into()),
+            quota_id: None,
+            offer_mapping: None,
+        };
+        assert!(with_value.matches(&s));
+        let key_only = ExclusionFilter {
+            tag_value: None,
+            ..with_value
+        };
+        assert!(key_only.matches(&s));
+    }
+
+    #[test]
+    fn ac_l5b_access_issue_never_untracks_and_is_exposed() {
+        let mut s = sub("sub-1", "Plain", "tenant-a");
+        s.access_issue = Some("AuthorizationFailed".into());
+        let td = TenantDefault {
+            tenant_id: TenantId::new("tenant-a"),
+            auto_track_new: true,
+        };
+        let (d, _, _, _) = resolve_subscription_decision(&s, None, &[], Some(&td));
+        assert_eq!(d, DecisionKind::Track);
+        assert_eq!(subscription_access_gap(&s), Some("AuthorizationFailed"));
+        s.access_issue = Some("  ".into());
+        assert_eq!(subscription_access_gap(&s), None);
+        s.access_issue = None;
+        assert_eq!(subscription_access_gap(&s), None);
+    }
 }
