@@ -119,7 +119,7 @@ Releasable checkpoints: **A = P0–P3** (trustworthy findings), **B = +P4/P5**, 
 
 1. `cargo test --workspace`, plus `npm run build` in `ui/`.
 2. The ACs listed for the phases in the checkpoint.
-3. `rg -ni "fnf" crates kits fixtures ui/src docs` shows no new hits.
+3. `rg -ni "<pilot-org-acronym>" crates kits fixtures ui/src docs` shows no new hits.
 4. Checkpoint A: a manual nonprod scan twice, confirming the interval count is stable and the inbox triage is per control.
 5. After P7: the parity report against azcompliance (7.4). Explain every count difference over 1%, or fix it.
 

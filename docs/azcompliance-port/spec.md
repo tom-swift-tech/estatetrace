@@ -401,7 +401,7 @@ Phase 7: check-map compile
 - AC-P7-2. A binding with 2 variants compiles to `<id>/<suffix>` controls with their own severity and filter.
 - AC-P7-3. An unknown `resource_kind` or missing `expected_setting` gives an error issue. `verified: false` gives a warning and `status: provisional` on every control.
 - AC-P7-4. The compiled pack passes `validate_pack` and can be imported through `/api/packs`.
-- Cross-cutting: `cargo test --workspace` green. `rg -ni "fnf" crates kits fixtures ui/src docs` returns no lines added by this work.
+- Cross-cutting: `cargo test --workspace` green. `rg -ni "<pilot-org-acronym>" crates kits fixtures ui/src docs` returns no lines added by this work.
 
 ## 7. Failure modes
 
