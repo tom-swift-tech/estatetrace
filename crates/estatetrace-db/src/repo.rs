@@ -554,6 +554,18 @@ pub async fn list_latest_resources(pool: &SqlitePool) -> Result<Vec<ResourceObse
     Ok(rows.into_iter().map(map_obs).collect())
 }
 
+/// Parse a stored RFC 3339 timestamp. A corrupt value is logged with its row id and yields `None`,
+/// so the caller applies its own fallback (review L7a).
+fn parse_stored_time(row_id: &str, field: &str, s: &str) -> Option<DateTime<Utc>> {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(d) => Some(d.with_timezone(&Utc)),
+        Err(e) => {
+            tracing::warn!(row_id, field, value = s, error = %e, "corrupt stored timestamp");
+            None
+        }
+    }
+}
+
 fn map_obs(
     row: (
         String,
@@ -592,6 +604,8 @@ fn map_obs(
         epoch,
         arm_meta,
     ) = row;
+    // Observations keep the now() fallback (spec §7); the warning names the row.
+    let observation_time = parse_stored_time(&id, "observation_time", &ot).unwrap_or_else(Utc::now);
     ResourceObservation {
         id,
         provider: Provider::Azure,
@@ -605,9 +619,7 @@ fn map_obs(
         tags: serde_json::from_str(&tags).unwrap_or(Value::Object(Default::default())),
         properties: serde_json::from_str(&props).unwrap_or(Value::Object(Default::default())),
         scan_id: scan,
-        observation_time: DateTime::parse_from_rfc3339(&ot)
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|_| Utc::now()),
+        observation_time,
         evidence_available: evidence != 0,
         lifecycle_epoch: epoch,
         arm_meta: serde_json::from_str(&arm_meta).unwrap_or(Value::Object(Default::default())),
@@ -874,6 +886,18 @@ pub async fn save_policy_pack(
     activated: bool,
     content: &Value,
 ) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if activated {
+        // Migration 008 allows one activated revision per pack. Deactivate the others first, in
+        // this transaction, so the save never trips the unique index.
+        sqlx::query(
+            "UPDATE policy_packs SET activated = 0 WHERE id = ? AND revision <> ? AND activated = 1",
+        )
+        .bind(id)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?;
+    }
     sqlx::query(
         "INSERT INTO policy_packs(id, name, revision, owner, activated, reviewed_by, content_json, created_at)
          VALUES(?,?,?,?,?,?,?,?)
@@ -892,8 +916,9 @@ pub async fn save_policy_pack(
     .bind(reviewed_by)
     .bind(content.to_string())
     .bind(Utc::now().to_rfc3339())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1454,20 +1479,20 @@ pub async fn list_known_networks(pool: &SqlitePool) -> Result<Vec<KnownNetwork>>
     Ok(rows
         .into_iter()
         .map(
-            |(id, name, cidrs, kind, owner, notes, enabled, created, updated)| KnownNetwork {
-                id,
-                name,
-                cidrs: serde_json::from_str(&cidrs).unwrap_or_default(),
-                kind,
-                owner,
-                notes,
-                enabled: enabled != 0,
-                created_at: DateTime::parse_from_rfc3339(&created)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                updated_at: DateTime::parse_from_rfc3339(&updated)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+            |(id, name, cidrs, kind, owner, notes, enabled, created, updated)| {
+                let created_at = parse_stored_time(&id, "created_at", &created).unwrap_or_else(Utc::now);
+                let updated_at = parse_stored_time(&id, "updated_at", &updated).unwrap_or_else(Utc::now);
+                KnownNetwork {
+                    id,
+                    name,
+                    cidrs: serde_json::from_str(&cidrs).unwrap_or_default(),
+                    kind,
+                    owner,
+                    notes,
+                    enabled: enabled != 0,
+                    created_at,
+                    updated_at,
+                }
             },
         )
         .collect())
@@ -1737,13 +1762,15 @@ pub async fn get_resource_group_tags(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(sid, rg, tags, at)| ResourceGroupTags {
-            subscription_id: SubscriptionId::new(sid),
-            resource_group: rg,
-            tags: serde_json::from_str(&tags).unwrap_or(Value::Object(Default::default())),
-            observed_at: DateTime::parse_from_rfc3339(&at)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now()),
+        .map(|(sid, rg, tags, at)| {
+            let row_id = format!("{sid}/{rg}");
+            let observed_at = parse_stored_time(&row_id, "observed_at", &at).unwrap_or_else(Utc::now);
+            ResourceGroupTags {
+                subscription_id: SubscriptionId::new(sid),
+                resource_group: rg,
+                tags: serde_json::from_str(&tags).unwrap_or(Value::Object(Default::default())),
+                observed_at,
+            }
         })
         .collect())
 }
