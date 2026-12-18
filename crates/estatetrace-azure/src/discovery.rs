@@ -157,22 +157,6 @@ fn next_page_uri(next_link: Option<String>, page_idx: usize) -> Result<Option<St
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn l7c_next_link_at_page_cap_is_an_error() {
-        assert!(next_page_uri(Some("https://next".into()), SUB_PAGE_CAP - 1).is_err());
-        assert_eq!(
-            next_page_uri(Some("https://next".into()), 3).unwrap(),
-            Some("https://next".to_string())
-        );
-        assert_eq!(next_page_uri(None, SUB_PAGE_CAP - 1).unwrap(), None);
-        assert_eq!(next_page_uri(Some(String::new()), 0).unwrap(), None);
-    }
-}
-
 /// Well-known offer / quota suggestions for exclusion rules.
 pub fn suggested_offer_searches() -> Vec<Value> {
     vec![
@@ -189,4 +173,20 @@ pub fn suggested_offer_searches() -> Vec<Value> {
             "filter": { "quota_id": "PayAsYouGo_2014-09-01", "offer_mapping": "PayAsYouGo" }
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l7c_next_link_at_page_cap_is_an_error() {
+        assert!(next_page_uri(Some("https://next".into()), SUB_PAGE_CAP - 1).is_err());
+        assert_eq!(
+            next_page_uri(Some("https://next".into()), 3).unwrap(),
+            Some("https://next".to_string())
+        );
+        assert_eq!(next_page_uri(None, SUB_PAGE_CAP - 1).unwrap(), None);
+        assert_eq!(next_page_uri(Some(String::new()), 0).unwrap(), None);
+    }
 }

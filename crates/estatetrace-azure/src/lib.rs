@@ -248,7 +248,7 @@ mod cmd_quote_tests {
                 return false;
             }
         }
-        !quoted && line.matches('"').count() % 2 == 0
+        !quoted && line.matches('"').count().is_multiple_of(2)
     }
 
     /// Split a command line produced by `cmd_quote`. `""` is an escaped quote.
