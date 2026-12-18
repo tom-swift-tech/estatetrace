@@ -1790,32 +1790,49 @@ async fn import_pack(
         .into_response());
     }
     let content = serde_json::to_value(&pack).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db::save_policy_pack(
-        &state.pool,
-        &pack.id,
-        &pack.name,
-        &pack.revision,
-        pack.owner.as_deref(),
-        Some(&req.reviewed_by),
-        req.activate,
-        &content,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if req.activate {
-        activate_revision(&state, &pack.id, &pack.revision)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
 
-    // Persist pack file privately using sanitized filename components.
+    // Persist pack file privately using sanitized filename components. The file is written before
+    // the DB save: a write failure returns 500 and nothing is saved (spec §7, review L4).
     let safe_id = sanitize_filename_part(&pack.id);
     let safe_rev = sanitize_filename_part(&pack.revision);
     let path = state
         .profile
         .join("packs")
         .join(format!("{safe_id}-{safe_rev}.yaml"));
-    let _ = std::fs::write(&path, req.yaml.unwrap_or_else(|| serde_yaml::to_string(&pack).unwrap_or_default()));
+    let text = req
+        .yaml
+        .clone()
+        .unwrap_or_else(|| serde_yaml::to_string(&pack).unwrap_or_default());
+    std::fs::write(&path, text).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // With `activate`, save + activate share one transaction; it closes the displaced revision's
+    // open findings with `pack_revision` (review L4, AC-P3-3).
+    if req.activate {
+        db::save_and_activate_policy_pack(
+            &state.pool,
+            &pack.id,
+            &pack.name,
+            &pack.revision,
+            pack.owner.as_deref(),
+            Some(&req.reviewed_by),
+            &content,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        db::save_policy_pack(
+            &state.pool,
+            &pack.id,
+            &pack.name,
+            &pack.revision,
+            pack.owner.as_deref(),
+            Some(&req.reviewed_by),
+            false,
+            &content,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
 
     Ok(Json(json!({
         "activated": req.activate,
@@ -1836,21 +1853,17 @@ async fn load_pilot(
     let pack = pilot_pack();
     let content =
         serde_json::to_value(&pack).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db::save_policy_pack(
+    db::save_and_activate_policy_pack(
         &state.pool,
         &pack.id,
         &pack.name,
         &pack.revision,
         pack.owner.as_deref(),
         Some("pilot"),
-        true,
         &content,
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    activate_revision(&state, &pack.id, &pack.revision)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
         "id": pack.id,
         "revision": pack.revision,
@@ -4508,6 +4521,62 @@ mod findings_api_tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    /// L4 (review): importing revision 2 with `activate` over the active revision 1 closes the
+    /// displaced revision's open findings with `pack_revision`, over HTTP.
+    #[tokio::test]
+    async fn l4_import_with_activate_closes_displaced_revision_findings() {
+        let (app, token, state) = seeded().await;
+        let displaced = |open: &[FindingInterval]| {
+            open.iter().filter(|f| f.pack_id == "PACK-1" && f.pack_revision == "1").count()
+        };
+        let open = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(displaced(&open), 3);
+        let mut pack = serde_json::to_value(pilot_pack()).unwrap();
+        pack["id"] = json!("PACK-1");
+        pack["revision"] = json!("2");
+        let (s, out) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/packs",
+            Some(json!({ "json": pack.to_string(), "reviewed_by": "operator", "activate": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        assert_eq!(out["activated"], json!(true), "{out}");
+        let open = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(displaced(&open), 0);
+        let active = db::active_policy_packs(&state.pool).await.unwrap();
+        assert!(active.iter().any(|p| p["id"] == "PACK-1" && p["revision"] == "2"), "{active:?}");
+        assert!(active.iter().all(|p| p["revision"] != "1"), "{active:?}");
+    }
+
+    /// L4 (review): a pack file that cannot be written surfaces as 500 and the DB save does not
+    /// happen (spec §7). Base code ignored the write error and saved the pack anyway.
+    #[tokio::test]
+    async fn l4_pack_file_write_failure_is_reported_and_saves_nothing() {
+        let (app, token, state) = seeded().await;
+        std::fs::remove_dir_all(state.profile.join("packs")).unwrap();
+        let before = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        let mut pack = serde_json::to_value(pilot_pack()).unwrap();
+        pack["id"] = json!("PACK-1");
+        pack["revision"] = json!("2");
+        let (s, out) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/packs",
+            Some(json!({ "json": pack.to_string(), "reviewed_by": "operator", "activate": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{out}");
+        let active = db::active_policy_packs(&state.pool).await.unwrap();
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(active[0]["revision"], "1");
+        let after = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(after.len(), before.len());
     }
 }
 
