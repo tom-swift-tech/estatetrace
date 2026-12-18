@@ -4,9 +4,10 @@ use crate::state::{save_settings, AppState};
 use crate::static_files::static_handler;
 use crate::theme::{load_theme, neutral_theme, theme_preview_payload};
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
@@ -109,6 +110,41 @@ pub fn router(state: AppState) -> Router {
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
+        // H1: DNS-rebinding guard. Outside CORS so a rebound Host is refused before any
+        // handler (API or static) runs.
+        .layer(middleware::from_fn_with_state(bind_port, host_guard))
+}
+
+/// DNS-rebinding guard (H1): a `Host` header that is not an exact loopback authority
+/// (and, when the bind port is known, on that port) is refused for every route.
+/// A missing `Host` is allowed: browsers always send one, in-process `oneshot` tests do not.
+async fn host_guard(State(port): State<Option<u16>>, req: Request, next: Next) -> Response {
+    let allowed = match req.headers().get(axum::http::header::HOST) {
+        None => true,
+        Some(v) => v
+            .to_str()
+            .map(|h| is_loopback_host_header(h, port))
+            .unwrap_or(false),
+    };
+    if allowed {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, Json(json!({ "error": "host not allowed" }))).into_response()
+    }
+}
+
+/// Reuses the origin host/port logic by parsing the authority as an `http://` URL.
+/// The authority must carry nothing but host[:port]: a path, query or userinfo means the
+/// value was crafted (e.g. `localhost\@evil`), so it is refused.
+fn is_loopback_host_header(host: &str, expected_port: Option<u16>) -> bool {
+    let url = format!("http://{host}");
+    let Ok(parsed) = url::Url::parse(&url) else {
+        return false;
+    };
+    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    is_loopback_origin_for_port(&url, expected_port)
 }
 
 fn require_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -4896,5 +4932,112 @@ mod reporting_api_tests {
         .await;
         let text = readout.to_string();
         assert!(!text.contains("OUT-1") && !text.contains("\"99\""), "{text}");
+    }
+}
+
+/// Slice A1 regression tests (HTTP boundary hardening). Literals only; fictional names.
+#[cfg(test)]
+mod a1_http_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn state_in() -> AppState {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::bootstrap_in(dir.path().to_path_buf())
+            .await
+            .expect("bootstrap");
+        let _kept = dir.keep();
+        state
+    }
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        host: Option<&str>,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(h) = host {
+            req = req.header("host", h);
+        }
+        if let Some(t) = token {
+            req = req
+                .header("x-session-token", t)
+                .header("origin", "http://127.0.0.1:8787");
+        }
+        let body = match body {
+            Some(b) => {
+                req = req.header("content-type", "application/json");
+                Body::from(b.to_string())
+            }
+            None => Body::empty(),
+        };
+        let res = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let headers = res.headers().clone();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn h1_host_header_parser() {
+        assert!(is_loopback_host_header("127.0.0.1:8787", Some(8787)));
+        assert!(is_loopback_host_header("localhost", None));
+        assert!(is_loopback_host_header("LOCALHOST:1", None));
+        assert!(is_loopback_host_header("[::1]:8787", Some(8787)));
+        assert!(!is_loopback_host_header("localhost:9999", Some(8787)));
+        assert!(!is_loopback_host_header("localhost.evil.example", None));
+        assert!(!is_loopback_host_header("evil@localhost", None));
+        assert!(!is_loopback_host_header("localhost/x", None));
+        assert!(!is_loopback_host_header("localhost?x", None));
+        assert!(!is_loopback_host_header("0.0.0.0", None));
+        assert!(!is_loopback_host_header("", None));
+    }
+
+    #[tokio::test]
+    async fn h1_foreign_host_is_rejected_on_api_and_static() {
+        let app = router(state_in().await);
+        for uri in ["/api/health", "/api/session", "/", "/index.html", "/some/spa/route"] {
+            let (s, _, body) = send(&app, "GET", uri, Some("evil.example"), None, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{uri}");
+            assert_eq!(body["error"], "host not allowed", "{uri}");
+        }
+        for host in [
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+            "evil@localhost",
+            "localhost/evil",
+            "",
+        ] {
+            let (s, _, _) = send(&app, "GET", "/api/health", Some(host), None, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "host {host:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn h1_loopback_and_missing_host_are_allowed() {
+        let app = router(state_in().await);
+        for host in [Some("127.0.0.1:8787"), Some("localhost"), Some("[::1]:8787"), None] {
+            let (s, _, _) = send(&app, "GET", "/api/health", host, None, None).await;
+            assert_eq!(s, StatusCode::OK, "host {host:?}");
+        }
+        let (s, _, _) = send(&app, "GET", "/", Some("localhost:8787"), None, None).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn h1_wrong_port_is_rejected_when_bound() {
+        let mut state = state_in().await;
+        state.bind_port = Some(8787);
+        let app = router(state);
+        let (s, _, _) = send(&app, "GET", "/api/health", Some("localhost:9999"), None, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _, _) = send(&app, "GET", "/api/health", Some("localhost:8787"), None, None).await;
+        assert_eq!(s, StatusCode::OK);
     }
 }
