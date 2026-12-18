@@ -77,8 +77,13 @@ fn load_settings_from(path: &Path) -> Result<SettingsDoc> {
     }
 }
 
+/// Serializes settings saves. The snapshot is taken while the lock is held, so the file ends up
+/// holding the newest in-memory settings regardless of how concurrent saves interleave.
+static SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn save_settings(state: &AppState) -> Result<()> {
     let path = state.profile.join("settings.json");
+    let _guard = SAVE_LOCK.lock().await;
     let s = state.settings.read().await.clone();
     write_atomic(&path, &serde_json::to_string_pretty(&s)?)?;
     Ok(())
@@ -86,8 +91,11 @@ pub async fn save_settings(state: &AppState) -> Result<()> {
 
 /// Temp file + rename so a crash mid-write cannot leave a truncated settings.json (L2).
 /// The temp file is a sibling so the rename stays on one volume; it replaces the target.
+/// Each write uses its own temp name so two writers can never share (and rename away) one file.
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let tmp = path.with_file_name("settings.json.tmp");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("settings.json.tmp-{}-{n}", std::process::id()));
     let result = std::fs::write(&tmp, contents).and_then(|()| std::fs::rename(&tmp, path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -129,21 +137,74 @@ mod tests {
             .await
             .expect("bootstrap");
         let before = std::fs::read_to_string(dir.path().join("settings.json")).expect("read");
-        // Block the temp path with a directory: an atomic save must fail and leave the
-        // real file untouched; a direct overwrite would succeed.
-        std::fs::create_dir(dir.path().join("settings.json.tmp")).expect("block tmp");
+        // Block the rename target with a non-empty directory: the save must fail and leave
+        // no temp file behind.
+        std::fs::remove_file(dir.path().join("settings.json")).expect("remove");
+        std::fs::create_dir(dir.path().join("settings.json")).expect("block target");
+        std::fs::write(dir.path().join("settings.json").join("keep"), b"x").expect("fill");
         state.settings.write().await.chat_history_enabled = true;
         assert!(save_settings(&state).await.is_err());
-        let after = std::fs::read_to_string(dir.path().join("settings.json")).expect("read");
-        assert_eq!(before, after);
+        assert!(temp_files(dir.path()).is_empty(), "{:?}", temp_files(dir.path()));
         // Normal save: new content lands and no temp file is left behind.
-        std::fs::remove_dir(dir.path().join("settings.json.tmp")).expect("unblock");
+        std::fs::remove_dir_all(dir.path().join("settings.json")).expect("unblock");
+        std::fs::write(dir.path().join("settings.json"), &before).expect("restore");
         save_settings(&state).await.expect("save");
         let saved: SettingsDoc = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join("settings.json")).expect("read"),
         )
         .expect("parse");
         assert!(saved.chat_history_enabled);
-        assert!(!dir.path().join("settings.json.tmp").exists());
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    fn temp_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("settings.json.tmp"))
+            .collect()
+    }
+
+    // R11: concurrent saves must all succeed and leave valid settings.json and no temp files.
+    #[test]
+    fn r11_concurrent_writes_do_not_collide() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        write_atomic(&path, &format!("{{\"t\":{t},\"i\":{i}}}"))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().expect("join"), Ok(()));
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok(), "{text}");
+        assert!(temp_files(dir.path()).is_empty());
+    }
+
+    #[tokio::test]
+    async fn r11_concurrent_save_settings_all_succeed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = AppState::bootstrap_in(dir.path().to_path_buf())
+            .await
+            .expect("bootstrap");
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let st = state.clone();
+            tasks.push(tokio::spawn(async move { save_settings(&st).await.is_ok() }));
+        }
+        for t in tasks {
+            assert!(t.await.expect("join"));
+        }
+        assert!(temp_files(dir.path()).is_empty());
     }
 }

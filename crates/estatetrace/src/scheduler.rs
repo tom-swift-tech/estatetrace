@@ -121,6 +121,7 @@ fn spawn_servicenow_loop(state: AppState) {
                             .await;
                         }
                     }
+                    let _ = db::set_queues_truncated(&state.pool, snap.truncated).await;
                     info!("scheduled ServiceNow queue refresh completed");
                 }
                 Err(e) => {

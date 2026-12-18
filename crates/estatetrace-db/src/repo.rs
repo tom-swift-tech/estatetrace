@@ -1064,18 +1064,54 @@ pub async fn set_pack_active_revision(
     revision: Option<&str>,
 ) -> Result<Vec<String>> {
     let mut tx = pool.begin().await?;
+    let before = set_active_revision_in(&mut tx, id, revision).await?;
+    tx.commit().await?;
+    Ok(before)
+}
+
+async fn set_active_revision_in(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    revision: Option<&str>,
+) -> Result<Vec<String>> {
     let before: Vec<(String,)> =
         sqlx::query_as("SELECT revision FROM policy_packs WHERE id = ? AND activated = 1")
             .bind(id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?;
     sqlx::query("UPDATE policy_packs SET activated = CASE WHEN ?2 IS NOT NULL AND revision = ?2 THEN 1 ELSE 0 END WHERE id = ?1")
         .bind(id)
         .bind(revision)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    tx.commit().await?;
     Ok(before.into_iter().map(|r| r.0).collect())
+}
+
+/// Make `revision` the pack's only active revision and, when a different revision was active,
+/// close the pack's open findings with `pack_revision`, all in one transaction (a failure
+/// leaves both the activation and the findings untouched). Returns the intervals closed.
+pub async fn activate_pack_revision(pool: &SqlitePool, id: &str, revision: &str) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let before = set_active_revision_in(&mut tx, id, Some(revision)).await?;
+    let closed = if before.iter().any(|r| r != revision) {
+        crate::findings::close_findings_for_pack_in(&mut tx, id, CloseReason::PackRevision).await?
+    } else {
+        0
+    };
+    tx.commit().await?;
+    Ok(closed)
+}
+
+/// Deactivate every revision of the pack and close its open findings with `pack_deactivated`,
+/// in one transaction. Returns the intervals closed.
+pub async fn deactivate_pack_revisions(pool: &SqlitePool, id: &str) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    set_active_revision_in(&mut tx, id, None).await?;
+    let closed =
+        crate::findings::close_findings_for_pack_in(&mut tx, id, CloseReason::PackDeactivated)
+            .await?;
+    tx.commit().await?;
+    Ok(closed)
 }
 
 pub async fn list_policy_packs(pool: &SqlitePool) -> Result<Vec<Value>> {
@@ -1540,18 +1576,35 @@ pub async fn set_queue_meta(
     Ok(())
 }
 
+/// Record whether the latest queue refresh hit a page cap (lists may be incomplete).
+pub async fn set_queues_truncated(pool: &SqlitePool, truncated: bool) -> Result<()> {
+    sqlx::query("UPDATE sn_queue_meta SET truncated = ?")
+        .bind(truncated as i64)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// True when the latest refresh of any queue was truncated by a page cap.
+pub async fn queues_truncated(pool: &SqlitePool) -> Result<bool> {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sn_queue_meta WHERE truncated != 0")
+        .fetch_one(pool)
+        .await?;
+    Ok(n > 0)
+}
+
 pub async fn get_queue_meta(pool: &SqlitePool) -> Result<Vec<Value>> {
     let rows = sqlx::query_as::<
         _,
-        (String, Option<String>, Option<String>, i64, i64, Option<String>),
+        (String, Option<String>, Option<String>, i64, i64, Option<String>, i64),
     >(
-        "SELECT queue_name, last_success, last_refresh, stale, unavailable, error FROM sn_queue_meta",
+        "SELECT queue_name, last_success, last_refresh, stale, unavailable, error, truncated FROM sn_queue_meta",
     )
     .fetch_all(pool)
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(name, ls, lr, stale, unavail, err)| {
+        .map(|(name, ls, lr, stale, unavail, err, trunc)| {
             serde_json::json!({
                 "queue_name": name,
                 "last_success": ls,
@@ -1559,6 +1612,7 @@ pub async fn get_queue_meta(pool: &SqlitePool) -> Result<Vec<Value>> {
                 "stale": stale != 0,
                 "unavailable": unavail != 0,
                 "error": err,
+                "truncated": trunc != 0,
             })
         })
         .collect())
@@ -1683,7 +1737,8 @@ pub async fn replace_network_exposure_findings_for(
     let scanned_json = serde_json::to_string(scanned)?;
     let mut tx = pool.begin().await?;
     sqlx::query(
-        "DELETE FROM network_exposure_findings WHERE subscription_id IN (SELECT value FROM json_each(?))",
+        // The PK is resource_id, so a case-only difference in subscription_id must still match the old row.
+        "DELETE FROM network_exposure_findings WHERE lower(subscription_id) IN (SELECT lower(value) FROM json_each(?))",
     )
     .bind(scanned_json)
     .execute(&mut *tx)

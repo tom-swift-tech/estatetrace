@@ -1876,11 +1876,7 @@ async fn load_pilot(
 /// its open findings close with `pack_revision` (spec invariant 8, AC-P3-3). Returns the
 /// number of intervals closed.
 async fn activate_revision(state: &AppState, pack_id: &str, revision: &str) -> anyhow::Result<u64> {
-    let before = db::set_pack_active_revision(&state.pool, pack_id, Some(revision)).await?;
-    if before.iter().any(|r| r != revision) {
-        return db::close_findings_for_pack(&state.pool, pack_id, CloseReason::PackRevision).await;
-    }
-    Ok(0)
+    db::activate_pack_revision(&state.pool, pack_id, revision).await
 }
 
 #[derive(Deserialize)]
@@ -1920,10 +1916,7 @@ async fn deactivate_pack(
 ) -> Result<Json<Value>, StatusCode> {
     require_mutation(&state, &headers)?;
     let id = urlencoding_decode(&id);
-    db::set_pack_active_revision(&state.pool, &id, None)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let closed = db::close_findings_for_pack(&state.pool, &id, CloseReason::PackDeactivated)
+    let closed = db::deactivate_pack_revisions(&state.pool, &id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({ "id": id, "activated": false, "closed": closed })))
@@ -2439,6 +2432,8 @@ async fn snow_refresh_queues(
         }
     }
 
+    db::set_queues_truncated(&state.pool, snap.truncated).await.ok();
+
     Ok(Json(json!({
         "refresh_instant": snap.refresh_instant,
         "timezone": snap.timezone,
@@ -2446,6 +2441,7 @@ async fn snow_refresh_queues(
         "scheduled_today": snap.scheduled_today,
         "high_priority_incidents": snap.high_priority_incidents,
         "errors": snap.errors,
+        "truncated": snap.truncated,
         "meta": db::get_queue_meta(&state.pool).await.unwrap_or_default(),
     })))
 }
@@ -2459,6 +2455,7 @@ async fn snow_queues(
         "executed": db::get_queue_cache(&state.pool, "executed").await.unwrap_or_default(),
         "scheduled_today": db::get_queue_cache(&state.pool, "scheduled_today").await.unwrap_or_default(),
         "high_priority_incidents": db::get_queue_cache(&state.pool, "high_priority_incidents").await.unwrap_or_default(),
+        "truncated": db::queues_truncated(&state.pool).await.unwrap_or(false),
         "meta": db::get_queue_meta(&state.pool).await.unwrap_or_default(),
     })))
 }
@@ -5515,5 +5512,26 @@ mod a1_http_tests {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].as_str().unwrap_or("").contains("sys_id"), "{v}");
+    }
+
+    /// R2: the cached queues response carries the page-cap flag so the UI banner can show.
+    #[tokio::test]
+    async fn r2_queues_response_carries_truncated_flag() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        db::set_queue_meta(&state.pool, "executed", None, false, false, None).await.unwrap();
+        db::set_queues_truncated(&state.pool, true).await.unwrap();
+        let app = router(state);
+        let (s, _, v) = send(
+            &app,
+            "GET",
+            "/api/connectors/servicenow/queues",
+            None,
+            Some(token.as_str()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["truncated"], json!(true), "{v}");
     }
 }

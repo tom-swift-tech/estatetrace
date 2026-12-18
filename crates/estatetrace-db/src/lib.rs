@@ -49,6 +49,7 @@ pub const MIGRATIONS: &[(i64, &str)] = &[
     (6, include_str!("../migrations/006_findings.sql")),
     (7, include_str!("../migrations/007_network_exposure.sql")),
     (8, include_str!("../migrations/008_review_fixes.sql")),
+    (9, include_str!("../migrations/009_queue_truncated.sql")),
 ];
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
