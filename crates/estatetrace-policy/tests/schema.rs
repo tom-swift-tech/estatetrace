@@ -110,7 +110,7 @@ fn public_kit_files_carry_no_private_content() {
         ("policy_pack.schema.json", SCHEMA),
     ];
     // Assembled at runtime so this file does not itself trip the repo-wide grep for them.
-    let org = "FNF";
+    let org = "CONTOSO";
     let banned = [
         format!("{}_", org.to_lowercase()),
         format!("{org}-AZURE"),
