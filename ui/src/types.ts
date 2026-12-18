@@ -119,6 +119,8 @@ export interface QueuesResponse {
   scheduled_today: SnTicket[];
   high_priority_incidents: SnTicket[];
   errors?: Record<string, string>;
+  /** Mirrors the server QueueSnapshot: a ServiceNow page cap was hit, so lists may be incomplete. */
+  truncated?: boolean;
   meta?: Array<{
     queue_name: string;
     last_success: string | null;
