@@ -2,6 +2,7 @@
 **/target
 ui/node_modules
 ui/dist
+ui/tsconfig.tsbuildinfo
 .DS_Store
 *.db
 *.db-wal
