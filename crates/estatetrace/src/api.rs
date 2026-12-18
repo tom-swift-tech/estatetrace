@@ -411,12 +411,27 @@ struct ScanReq {
     subscription_ids: Option<Vec<String>>,
 }
 
+/// L7d: refuse a trigger while a scan holds `scan_lock` instead of spawning a task that
+/// queues behind it (repeated clicks would stack unbounded waiters). This is a check, not a
+/// reservation: a second trigger racing the first can still queue once, which the scan
+/// itself serialises on the same lock. Both scan kinds share the lock, so either blocks both.
+fn scan_not_running(state: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
+    match state.scan_lock.try_lock() {
+        Ok(_guard) => Ok(()),
+        Err(_) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "scan already running" })),
+        )),
+    }
+}
+
 async fn trigger_scan(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Option<Json<ScanReq>>,
-) -> Result<Json<Value>, StatusCode> {
-    require_mutation(&state, &headers)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_mutation(&state, &headers).map_err(status_json)?;
+    scan_not_running(&state)?;
     let subscription_ids = body
         .and_then(|Json(req)| req.subscription_ids)
         .filter(|ids| !ids.is_empty());
@@ -2991,8 +3006,9 @@ async fn trigger_network_scan(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<NetworkScanReq>,
-) -> Result<Json<Value>, StatusCode> {
-    require_mutation(&state, &headers)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_mutation(&state, &headers).map_err(status_json)?;
+    scan_not_running(&state)?;
     let all_tenant = !req.tracked_only;
     let include_dev = req.include_dev_and_payg;
     tokio::spawn({
@@ -5190,6 +5206,21 @@ mod a1_http_tests {
         let uri = "/api/connectors/servicenow/incidents/abc/changes-before?lookback_hours=720";
         let (_, _, out) = send(&app, "GET", uri, None, Some(&token), None).await;
         assert!(!out["error"].as_str().unwrap_or("").contains("lookback_hours"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn l7d_scan_triggers_return_409_while_a_scan_holds_the_lock() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let lock = state.scan_lock.clone();
+        let app = router(state);
+        // Held for the whole test: nothing below may start (or queue) a real scan.
+        let _held = lock.lock().await;
+        for uri in ["/api/scan", "/api/network/scan"] {
+            let (s, _, out) = send(&app, "POST", uri, None, Some(&token), Some(json!({}))).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{uri}");
+            assert_eq!(out["error"], "scan already running", "{uri}");
+        }
     }
 
     #[tokio::test]
