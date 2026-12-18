@@ -267,7 +267,7 @@ fn types_without_a_join_are_unaffected() {
     assert_eq!(with, without);
     assert!(with.get("join").is_none());
 
-    let with_evs = run(&[site.clone()], &joins);
+    let with_evs = run(std::slice::from_ref(&site), &joins);
     let without_evs = run(&[site], &JoinIndex::empty());
     assert_eq!(
         with_evs.len(),

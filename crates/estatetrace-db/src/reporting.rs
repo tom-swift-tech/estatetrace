@@ -315,7 +315,7 @@ pub fn aggregate_queue(
             Lane::Hygiene => "hygiene",
         };
         let key = group_key(r);
-        let is_new = last_visit.map_or(true, |lv| r.opened_at > lv);
+        let is_new = last_visit.is_none_or(|lv| r.opened_at > lv);
         let acc = groups
             .entry((r.control_id.clone(), lane_key, key.clone(), r.environment.clone()))
             .or_insert_with(|| Acc {
@@ -345,7 +345,7 @@ pub fn aggregate_queue(
             a.row
         })
         .collect();
-    out.sort_by(|a, b| b.count.cmp(&a.count));
+    out.sort_by_key(|r| std::cmp::Reverse(r.count));
     out
 }
 

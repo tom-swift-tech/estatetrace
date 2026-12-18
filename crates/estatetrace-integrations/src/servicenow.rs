@@ -326,7 +326,7 @@ impl ServiceNowClient {
                 .map(|e| e >= start && e <= now)
                 .unwrap_or(false)
         });
-        tickets.sort_by(|a, b| b.actual_end.cmp(&a.actual_end));
+        tickets.sort_by_key(|t| std::cmp::Reverse(t.actual_end));
         Ok((self.filter_scope(tickets), truncated))
     }
 
@@ -358,7 +358,7 @@ impl ServiceNowClient {
                 .map(|s| s >= day_start && s < day_end)
                 .unwrap_or(false)
         });
-        tickets.sort_by(|a, b| a.planned_start.cmp(&b.planned_start));
+        tickets.sort_by_key(|t| t.planned_start);
         Ok((self.filter_scope(tickets), truncated))
     }
 
@@ -687,7 +687,7 @@ fn classify_changes_before_incident_with_affected(
         }
     }
 
-    completed.sort_by(|a, b| b.change.actual_end.cmp(&a.change.actual_end));
+    completed.sort_by_key(|a| std::cmp::Reverse(a.change.actual_end));
 
     json!({
         "anchor": anchor,
@@ -750,17 +750,17 @@ fn extract_task_ci_ids(rows: &[Value]) -> HashSet<String> {
 }
 
 fn same_resource(inc: &SnTicket, chg: &SnTicket) -> bool {
-    match (&inc.configuration_item_sys_id, &chg.configuration_item_sys_id) {
-        (Some(a), Some(b)) if !a.is_empty() && a == b => true,
-        _ => false,
-    }
+    matches!(
+        (&inc.configuration_item_sys_id, &chg.configuration_item_sys_id),
+        (Some(a), Some(b)) if !a.is_empty() && a == b
+    )
 }
 
 fn same_service(inc: &SnTicket, chg: &SnTicket) -> bool {
-    match (&inc.service, &chg.service) {
-        (Some(a), Some(b)) if !a.is_empty() && a.eq_ignore_ascii_case(b) => true,
-        _ => false,
-    }
+    matches!(
+        (&inc.service, &chg.service),
+        (Some(a), Some(b)) if !a.is_empty() && a.eq_ignore_ascii_case(b)
+    )
 }
 
 fn parse_tickets(instance_url: &str, result: &Value, kind: &str) -> Vec<SnTicket> {

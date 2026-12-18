@@ -1277,7 +1277,7 @@ async fn readout_payload(state: &AppState) -> anyhow::Result<Value> {
             if !active.contains(&g.pack_id) {
                 continue;
             }
-            let category = serde_json::to_value(&g.category)?
+            let category = serde_json::to_value(g.category)?
                 .as_str()
                 .unwrap_or_default()
                 .to_string();

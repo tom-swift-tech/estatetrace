@@ -266,6 +266,8 @@ struct SubscriptionPass {
 
 /// Page Resource Graph, commit each batch, resume from checkpoint.
 /// `mark_missing` only when the inventory completes AND the pass started from the beginning.
+// The pass threads the scan context through as separate parameters; kept as-is to avoid a refactor.
+#[allow(clippy::too_many_arguments)]
 async fn scan_subscription_paged(
     state: &AppState,
     collector: &Collector,

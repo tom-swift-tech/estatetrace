@@ -50,7 +50,7 @@ fn bulk_exclude_rename_and_new_match() {
 
     let mut renamed = subs[1].clone();
     renamed.name = "MSDN Renamed Workstation".into();
-    let (d, _, _, _) = resolve_subscription_decision(&renamed, None, &[rule.clone()], None);
+    let (d, _, _, _) = resolve_subscription_decision(&renamed, None, std::slice::from_ref(&rule), None);
     assert_eq!(d, DecisionKind::Exclude);
 
     let new_sub = SubscriptionInfo {
@@ -64,7 +64,7 @@ fn bulk_exclude_rename_and_new_match() {
         last_refresh: None,
         metadata_read: true,
     };
-    let (d2, _, _, _) = resolve_subscription_decision(&new_sub, None, &[rule.clone()], None);
+    let (d2, _, _, _) = resolve_subscription_decision(&new_sub, None, std::slice::from_ref(&rule), None);
     assert_eq!(d2, DecisionKind::Exclude);
 
     let explicit = ScopeDecision {

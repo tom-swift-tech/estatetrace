@@ -40,17 +40,17 @@ mod tests {
         };
 
         let (d1, src1, _, _) =
-            resolve_subscription_decision(&s1, None, &[rule.clone()], None);
+            resolve_subscription_decision(&s1, None, std::slice::from_ref(&rule), None);
         assert_eq!(d1, DecisionKind::Exclude);
         assert_eq!(src1, DecisionSource::SavedRule);
 
         // Rename keeps exclusion via name contains MSDN still... renamed still has MSDN
         let (d_renamed, _, _, _) =
-            resolve_subscription_decision(&renamed, None, &[rule.clone()], None);
+            resolve_subscription_decision(&renamed, None, std::slice::from_ref(&rule), None);
         assert_eq!(d_renamed, DecisionKind::Exclude);
 
         // New matching subscription also excluded
-        let (d2, _, _, _) = resolve_subscription_decision(&s2, None, &[rule.clone()], None);
+        let (d2, _, _, _) = resolve_subscription_decision(&s2, None, std::slice::from_ref(&rule), None);
         assert_eq!(d2, DecisionKind::Exclude);
 
         // Explicit track override wins
