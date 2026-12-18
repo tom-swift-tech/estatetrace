@@ -97,14 +97,29 @@ async fn run_network_scan_body(
         include_dev_and_payg,
     );
 
-    if sub_ids.is_empty() {
-        db::finish_scan_run(
+    // L5b: a subscription with a provider access issue is not collected and not in the replaced
+    // set, so its existing findings stay. It gets a labelled gap and the run is partial.
+    let (sub_ids, gapped) = split_access_gaps(&all_subs, sub_ids);
+    for (id, reason) in &gapped {
+        warn!("network scan skipping {id}: provider access issue: {reason}");
+        db::upsert_coverage(
             &state.pool,
-            &scan_id,
-            "empty_scope",
-            Some("no accessible or tracked subscriptions"),
+            "azure_network_exposure",
+            id,
+            None,
+            false,
+            Some(&format!("provider access issue: {reason}")),
         )
         .await?;
+    }
+
+    if sub_ids.is_empty() {
+        let (completeness, note) = if gapped.is_empty() {
+            ("empty_scope", "no accessible or tracked subscriptions")
+        } else {
+            ("partial", "every selected subscription has a provider access issue")
+        };
+        db::finish_scan_run(&state.pool, &scan_id, completeness, Some(note)).await?;
         return Ok(NetworkScanSummary {
             scan_id,
             subscriptions_scanned: 0,
@@ -144,7 +159,12 @@ async fn run_network_scan_body(
         .filter(|r| r.outcome == estatetrace_core::EvalOutcome::Unknown)
         .count();
 
-    db::finish_scan_run(&state.pool, &scan_id, "complete", None).await?;
+    let (completeness, note) = if gapped.is_empty() {
+        ("complete", None)
+    } else {
+        ("partial", Some("subscriptions skipped for provider access issues"))
+    };
+    db::finish_scan_run(&state.pool, &scan_id, completeness, note).await?;
     info!(
         "network exposure scan {scan_id} complete: {} resources ({failing} fail, {passing} pass, {unknown} unknown)",
         results.len()
@@ -170,7 +190,13 @@ pub async fn reevaluate_network_exposure(state: &AppState) -> Result<usize> {
     let existing_ids: HashSet<String> = existing.into_iter().map(|f| f.resource_id).collect();
     let latest = db::list_latest_resources(&state.pool).await?;
     let all_subs = db::list_subscriptions(&state.pool).await.unwrap_or_default();
-    let network_obs = reevaluation_candidates(&existing_ids, latest, &all_subs);
+    // L5b: leave access-gap subscriptions' findings untouched.
+    let (_, gapped) = split_access_gaps(&all_subs, all_subs.iter().map(|s| s.id.0.clone()).collect());
+    let gapped_ids: HashSet<String> = gapped.into_iter().map(|(id, _)| id).collect();
+    let network_obs: Vec<_> = reevaluation_candidates(&existing_ids, latest, &all_subs)
+        .into_iter()
+        .filter(|o| !gapped_ids.contains(&o.subscription_id.0))
+        .collect();
     if network_obs.is_empty() {
         return Ok(0);
     }
@@ -178,6 +204,7 @@ pub async fn reevaluate_network_exposure(state: &AppState) -> Result<usize> {
     // findings (so a resource that vanished still drops out) and those it re-evaluated.
     let scanned: Vec<String> = existing_subs
         .into_iter()
+        .filter(|s| !gapped_ids.contains(s))
         .chain(network_obs.iter().map(|o| o.subscription_id.0.clone()))
         .collect::<BTreeSet<String>>()
         .into_iter()
@@ -232,6 +259,27 @@ async fn apply_discovery(
         db::upsert_subscription(&state.pool, s).await?;
     }
     Ok(())
+}
+
+/// Split selected subscription ids into those to collect and `(id, reason)` pairs for those with a
+/// provider access issue (`subscription_access_gap`), which must be skipped but stay tracked.
+fn split_access_gaps(
+    all_subs: &[SubscriptionInfo],
+    selected: Vec<String>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut ok = Vec::new();
+    let mut gapped = Vec::new();
+    for id in selected {
+        let reason = all_subs
+            .iter()
+            .find(|s| s.id.0 == id)
+            .and_then(estatetrace_core::subscription_access_gap);
+        match reason {
+            Some(r) => gapped.push((id, r.to_string())),
+            None => ok.push(id),
+        }
+    }
+    (ok, gapped)
 }
 
 /// Apply subscription selection and DEV/VS/PAYG exclusion consistently across both
@@ -527,5 +575,151 @@ mod scan_fix_tests {
         .unwrap();
         assert!(row.0.is_some(), "run must be finished, not left running");
         assert_eq!(row.1, "failed");
+    }
+}
+
+#[cfg(test)]
+mod access_gap_tests {
+    use super::*;
+    use estatetrace_core::{
+        EvalOutcome, NetworkAclVerdict, Provider, ResourceId, ResourceObservation, SubscriptionId,
+        TenantId, TenantInfo,
+    };
+    use serde_json::json;
+
+    async fn gap_state() -> (tempfile::TempDir, AppState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::bootstrap_in(dir.path().to_path_buf()).await.unwrap();
+        db::upsert_tenant(
+            &state.pool,
+            &TenantInfo {
+                id: TenantId::new("t-1"),
+                name: "Tenant".into(),
+                needs_sign_in: false,
+                last_refresh: None,
+                access_issue: None,
+            },
+        )
+        .await
+        .unwrap();
+        db::set_tenant_default(
+            &state.pool,
+            &estatetrace_core::TenantDefault {
+                tenant_id: TenantId::new("t-1"),
+                auto_track_new: true,
+            },
+        )
+        .await
+        .unwrap();
+        db::upsert_subscription(
+            &state.pool,
+            &SubscriptionInfo {
+                id: SubscriptionId::new("sub-g"),
+                tenant_id: TenantId::new("t-1"),
+                name: "gapped".into(),
+                state: "Enabled".into(),
+                quota_id: None,
+                tags: json!({}),
+                access_issue: Some("AuthorizationFailed".into()),
+                last_refresh: None,
+                metadata_read: true,
+            },
+        )
+        .await
+        .unwrap();
+        (dir, state)
+    }
+
+    fn obs() -> ResourceObservation {
+        ResourceObservation {
+            id: "obs-g".into(),
+            provider: Provider::Azure,
+            resource_id: ResourceId::new("/subscriptions/sub-g/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/g"),
+            tenant_id: TenantId::new("t-1"),
+            subscription_id: SubscriptionId::new("sub-g"),
+            resource_type: "microsoft.storage/storageaccounts".into(),
+            name: "g".into(),
+            location: None,
+            resource_group: Some("rg".into()),
+            tags: json!({}),
+            properties: json!({}),
+            scan_id: "scan-1".into(),
+            observation_time: chrono::Utc::now(),
+            evidence_available: true,
+            lifecycle_epoch: 1,
+            arm_meta: json!({}),
+        }
+    }
+
+    fn old_finding() -> NetworkExposureResult {
+        NetworkExposureResult {
+            resource_id: obs().resource_id.0,
+            subscription_id: "sub-g".into(),
+            tenant_id: "t-1".into(),
+            resource_type: "microsoft.storage/storageaccounts".into(),
+            name: "g".into(),
+            resource_group: None,
+            location: None,
+            verdict: NetworkAclVerdict::PublicDisabled,
+            outcome: EvalOutcome::Pass,
+            public_network_access: None,
+            default_action: None,
+            bypass: None,
+            offending_entries: vec![],
+            known_network_matches: vec![],
+            microsoft_excluded: vec![],
+            private_matches: vec![],
+            notes: vec!["old-finding-marker".into()],
+            evaluated_at: chrono::Utc::now() - chrono::Duration::days(3),
+        }
+    }
+
+    // L5b for the network scan: an access-gap subscription is neither collected nor replaced.
+    #[tokio::test]
+    async fn l5b_network_scan_keeps_findings_of_access_gap_subscription_and_labels_gap() {
+        let (_dir, state) = gap_state().await;
+        db::replace_network_exposure_findings_for(&state.pool, &["sub-g".to_string()], &[old_finding()])
+            .await
+            .unwrap();
+
+        let summary = run_network_exposure_scan(&state, false, false).await.unwrap();
+
+        assert_eq!(summary.subscriptions_scanned, 0);
+        let kept = db::list_network_exposure_findings(&state.pool).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].notes, vec!["old-finding-marker".to_string()]);
+        let gap: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT gap_start, notes FROM source_coverage
+             WHERE source = 'azure_network_exposure' AND subscription_id = 'sub-g'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(gap.0.is_some());
+        assert!(gap.1.unwrap_or_default().contains("provider access issue: AuthorizationFailed"));
+        let run: (Option<String>, String) = sqlx::query_as(
+            "SELECT finished_at, completeness FROM scan_runs WHERE source = 'azure_network_exposure'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .unwrap();
+        assert!(run.0.is_some());
+        assert_eq!(run.1, "partial");
+    }
+
+    // L5b for re-evaluation: it must not rewrite an access-gap subscription's findings.
+    #[tokio::test]
+    async fn l5b_reevaluation_leaves_access_gap_subscription_findings_alone() {
+        let (_dir, state) = gap_state().await;
+        db::insert_observation(&state.pool, &obs()).await.unwrap();
+        db::replace_network_exposure_findings_for(&state.pool, &["sub-g".to_string()], &[old_finding()])
+            .await
+            .unwrap();
+
+        let n = reevaluate_network_exposure(&state).await.unwrap();
+
+        assert_eq!(n, 0);
+        let kept = db::list_network_exposure_findings(&state.pool).await.unwrap();
+        assert_eq!(kept[0].notes, vec!["old-finding-marker".to_string()]);
     }
 }
