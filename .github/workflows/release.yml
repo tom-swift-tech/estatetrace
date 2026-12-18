@@ -31,6 +31,9 @@ jobs:
           npm ci
           npm run build
 
+      - name: Run workspace tests
+        run: cargo test --workspace
+
       - name: Build release binary
         run: cargo build -p estatetrace --release
 
