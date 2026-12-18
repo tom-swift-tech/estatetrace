@@ -663,10 +663,10 @@ async fn list_changes(
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut changes = db::list_recent_changes(&state.pool, 200)
+    // L3: the subscription filter runs in SQL before LIMIT, so untracked changes cannot fill the window.
+    let changes = db::list_recent_changes_scoped(&state.pool, &tracked, 200)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    changes.retain(|c| tracked.iter().any(|t| t == c.subscription_id.as_str()));
     Ok(Json(json!({ "changes": changes })))
 }
 
@@ -708,13 +708,13 @@ async fn inbox(
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let changes = db::list_recent_changes(&state.pool, 500)
+    // L3: scoped in SQL before LIMIT (see `list_changes`).
+    let changes = db::list_recent_changes_scoped(&state.pool, &tracked, 500)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let ctx = ClassCtx::load(&state).await;
     let changes: Vec<ChangeEvent> = changes
         .into_iter()
-        .filter(|ch| tracked.iter().any(|t| t == ch.subscription_id.as_str()))
         .filter(|ch| {
             q.subscription_id
                 .as_deref()
@@ -5061,6 +5061,59 @@ mod reporting_api_tests {
         .await;
         let text = readout.to_string();
         assert!(!text.contains("OUT-1") && !text.contains("\"99\""), "{text}");
+    }
+
+    /// L3 (review): untracked change events newer than the tracked one must not push it out of
+    /// the recent-changes window. Literal bounds: 600 untracked events, window of 200.
+    #[tokio::test]
+    async fn l3_recent_changes_filter_by_scope_before_the_limit() {
+        let (app, token, state) = seeded().await;
+        let base = Utc::now() - Duration::hours(2);
+        db::insert_change_event(
+            &state.pool,
+            &ChangeEvent {
+                id: "chg-l3-tracked".into(),
+                resource_id: ResourceId::new(rid(TRACKED, "l3-tracked")),
+                subscription_id: SubscriptionId::new(TRACKED),
+                source_event_id: Some("test:l3:tracked".into()),
+                label: ChangeLabel::Updated,
+                times: DualTime { event_time: None, observation_time: base },
+                before: None,
+                after: None,
+                property_diffs: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        for i in 0..600i64 {
+            db::insert_change_event(
+                &state.pool,
+                &ChangeEvent {
+                    id: format!("chg-l3-untracked-{i}"),
+                    resource_id: ResourceId::new(rid(UNTRACKED, &format!("l3-{i}"))),
+                    subscription_id: SubscriptionId::new(UNTRACKED),
+                    source_event_id: Some(format!("test:l3:untracked:{i}")),
+                    label: ChangeLabel::Updated,
+                    times: DualTime {
+                        event_time: None,
+                        observation_time: base + Duration::seconds(i + 1),
+                    },
+                    before: None,
+                    after: None,
+                    property_diffs: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let v = get(&app, &token, "/api/changes").await;
+        let changes = v["changes"].as_array().unwrap();
+        assert!(
+            changes.iter().any(|c| c["id"] == "chg-l3-tracked"),
+            "tracked change displaced by untracked ones: {} rows",
+            changes.len()
+        );
+        assert!(changes.iter().all(|c| c["subscription_id"] == TRACKED), "{v}");
     }
 }
 
