@@ -163,6 +163,11 @@ export default function Operations() {
         </span>
       </div>
       {error && <div className="panel">{error}</div>}
+      {queues?.truncated && (
+        <div className="badge unknown" style={{ marginBottom: "0.4rem" }}>
+          Results truncated: ServiceNow paging hit its cap, so these lists may be incomplete.
+        </div>
+      )}
       <QueueTable title="Changes executed (48h)" rows={queues?.executed} />
       <QueueTable title="Changes scheduled today" rows={queues?.scheduled_today} />
       <QueueTable
