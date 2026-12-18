@@ -11,6 +11,10 @@ import Exports from "./pages/Exports";
 import Operations from "./pages/Operations";
 import NetworkExposure from "./pages/NetworkExposure";
 import Settings from "./pages/Settings";
+import Overview from "./pages/Overview";
+import Estate from "./pages/Estate";
+import Violations from "./pages/Violations";
+import Freshness from "./Freshness";
 
 export default function App() {
   const [ready, setReady] = useState(false);
@@ -45,8 +49,12 @@ export default function App() {
         <div className="brand">EstateTrace</div>
         <nav className="nav">
           <NavLink to="/" end>
-            Change inbox
+            Overview
           </NavLink>
+          <NavLink to="/estate">Estate</NavLink>
+          <NavLink to="/violations">Violations</NavLink>
+          <div className="nav-group">Operations</div>
+          <NavLink to="/inbox">Change inbox</NavLink>
           <NavLink to="/operations">ServiceNow ops</NavLink>
           <NavLink to="/compliance">Compliance</NavLink>
           <NavLink to="/network">Network exposure</NavLink>
@@ -59,14 +67,14 @@ export default function App() {
       </aside>
       <div className="content">
         <header className="header">
-          <div>Production change inbox</div>
-          <div className="muted" style={{ color: "#d9e2ec" }}>
-            Local Azure MVP
-          </div>
+          <Freshness />
         </header>
         <main className="main">
           <Routes>
-            <Route path="/" element={<Inbox />} />
+            <Route path="/" element={<Overview />} />
+            <Route path="/estate" element={<Estate />} />
+            <Route path="/violations" element={<Violations />} />
+            <Route path="/inbox" element={<Inbox />} />
             <Route path="/operations" element={<Operations />} />
             <Route path="/compliance" element={<Compliance />} />
             <Route path="/network" element={<NetworkExposure />} />
