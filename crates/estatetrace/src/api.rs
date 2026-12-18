@@ -4666,7 +4666,7 @@ mod reporting_api_tests {
             ..Default::default()
         });
 
-        let scan = db::create_scan_run(pool, "test").await.unwrap();
+        let scan = db::create_scan_run(pool, "azure_resource_graph").await.unwrap();
         let now = Utc::now();
         let recent = now - Duration::hours(1);
         let old = now - Duration::days(9);
