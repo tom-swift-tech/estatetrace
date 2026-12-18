@@ -130,24 +130,28 @@ fn bicep_comment(s: &str) -> String {
 /// Azure caps policy definition and assignment names at 64: the fixed `estatetrace-` prefix
 /// (12) plus the longest suffix `-modify-tag` (11) leave 41 for the fragment, so every
 /// generated name fits whatever the id.
-/// `_` becomes `-` and ASCII letters are lowercased (the long-standing export naming, so
-/// ordinary ids keep their exact output). An id holding any other character, or one that is
-/// truncated, gets a hash suffix of the original so that two distinct ids cannot collide.
+/// An id that is already plain lowercase `[a-z0-9-]` and fits keeps its exact name. Any other
+/// id gets a hash suffix of the original, whenever the mapping is lossy: a changed character
+/// (`_` becomes `-`, an upper-case letter is folded) or a truncation. So `FIN_014`, `FIN-014`
+/// and `fin_014` stay distinct, and `fin-014` keeps its plain name.
 fn policy_resource_name(s: &str) -> String {
     const MAX: usize = 41;
-    let mut changed = false;
+    let mut lossy = false;
     let mapped: String = s
         .chars()
         .map(|c| match c {
-            '_' => '-',
-            c if c.is_ascii_alphanumeric() || c == '-' => c.to_ascii_lowercase(),
+            'a'..='z' | '0'..='9' | '-' => c,
+            'A'..='Z' => {
+                lossy = true;
+                c.to_ascii_lowercase()
+            }
             _ => {
-                changed = true;
+                lossy = true;
                 '-'
             }
         })
         .collect();
-    if !changed && mapped.len() <= MAX {
+    if !lossy && mapped.len() <= MAX {
         return mapped;
     }
     // FNV-1a 32-bit: stable across runs and platforms, no dependency needed.
@@ -190,6 +194,17 @@ fn single_check(control: &Control) -> Result<&Leaf, String> {
     }
 }
 
+/// Azure Policy evaluates a deployed string that starts with `[` as an ARM expression. How Bicep
+/// emits such a pack value is not verified here, so the export refuses it rather than risk a
+/// live expression.
+fn is_expression_like(s: &str) -> bool {
+    s.starts_with('[')
+}
+
+fn expression_reason(what: &str) -> String {
+    format!("{what} starts with '[', which Azure Policy evaluates as an expression; not exportable")
+}
+
 /// The `if` condition for an audit export, or the reason it cannot be exported faithfully.
 /// Only `in`, `equals` and `exists` map to a verified Azure Policy condition (H2).
 fn audit_condition(control: &Control) -> Result<String, String> {
@@ -215,6 +230,9 @@ fn audit_condition(control: &Control) -> Result<String, String> {
                 .and_then(|v| v.as_array())
                 .and_then(|arr| arr.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| "'in' needs a list of strings to export".to_string())?;
+            if let Some(v) = items.iter().find(|v| is_expression_like(v)) {
+                return Err(expression_reason(&format!("value '{v}'")));
+            }
             let list = items.into_iter().map(bicep_str).collect::<Vec<_>>().join(", ");
             Ok(format!("field: {field}\n        notIn: [{list}]"))
         }
@@ -224,6 +242,9 @@ fn audit_condition(control: &Control) -> Result<String, String> {
                 .as_ref()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "'equals' needs a string value to export".to_string())?;
+            if is_expression_like(val) {
+                return Err(expression_reason(&format!("value '{val}'")));
+            }
             Ok(format!("field: {field}\n        notEquals: {}", bicep_str(val)))
         }
         _ => Ok(format!("field: {field}\n        exists: false")),
@@ -296,6 +317,14 @@ fn build_export(
                     );
                 }
             }
+            if is_expression_like(tag_name) {
+                return unsupported(
+                    "modify",
+                    expression_reason(&format!("tag name '{tag_name}'")),
+                    control,
+                    pack,
+                );
+            }
             if !is_safe_tag_name(tag_name) || tag_name.is_empty() {
                 return unsupported(
                     "modify",
@@ -361,6 +390,14 @@ fn build_export(
                     pack,
                 );
             };
+            if is_expression_like(&target_type) {
+                return unsupported(
+                    "deployIfNotExists",
+                    expression_reason(&format!("resource_type '{target_type}'")),
+                    control,
+                    pack,
+                );
+            }
             let bicep = render_dine_diagnostics_bicep(control, &target_type, target_scope);
             let mapping = json!({
                 "control_id": control.id,
@@ -382,18 +419,30 @@ fn build_export(
                 mapping,
             )
         }
-        "deny" => (
-            "deny".into(),
-            false,
-            "Blocking deny requires explicit policy-owner approval; defaulting suggestion to audit".into(),
-            vec![],
-            render_audit_bicep(control, target_scope).unwrap_or_default(),
-            json!({
-                "control_id": control.id,
-                "effect": "audit",
-                "requested_effect": "deny",
-            }),
-        ),
+        "deny" => {
+            let (reason, bicep) = match render_audit_bicep(control, target_scope) {
+                Ok(bicep) => (
+                    "Blocking deny requires explicit policy-owner approval; defaulting suggestion to audit".to_string(),
+                    bicep,
+                ),
+                Err(audit_reason) => (
+                    format!("Blocking deny requires explicit policy-owner approval; the audit suggestion is not exportable either: {audit_reason}"),
+                    String::new(),
+                ),
+            };
+            (
+                "deny".into(),
+                false,
+                reason,
+                vec![],
+                bicep,
+                json!({
+                    "control_id": control.id,
+                    "effect": "audit",
+                    "requested_effect": "deny",
+                }),
+            )
+        }
         _ => match render_audit_bicep(control, target_scope) {
             Ok(bicep) => (
                 "audit".into(),
@@ -807,7 +856,8 @@ controls:
 
     #[test]
     fn policy_resource_name_is_plain_deterministic_and_bounded() {
-        assert_eq!(policy_resource_name("FIN_014"), "fin-014");
+        assert_eq!(policy_resource_name("fin-014"), "fin-014");
+        assert_ne!(policy_resource_name("FIN_014"), policy_resource_name("fin-014"));
         let a = policy_resource_name("A.B");
         assert_ne!(a, policy_resource_name("A-B"));
         assert_eq!(a, policy_resource_name("A.B"));
