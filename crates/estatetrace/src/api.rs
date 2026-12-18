@@ -2475,9 +2475,17 @@ async fn snow_changes_before(
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ChangesBeforeQuery>,
-) -> Result<Json<Value>, StatusCode> {
-    require_session(&state, &headers)?;
-    let client = snow_client(&state).await?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_session(&state, &headers).map_err(status_json)?;
+    // L1: bound the lookback (1 hour .. 30 days) before it reaches a ServiceNow query.
+    let lookback = q.lookback_hours.unwrap_or(48);
+    if !(1..=720).contains(&lookback) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "lookback_hours must be between 1 and 720" })),
+        ));
+    }
+    let client = snow_client(&state).await.map_err(status_json)?;
     // Load incident from cache
     let incidents = db::get_queue_cache(&state.pool, "high_priority_incidents")
         .await
@@ -2488,14 +2496,14 @@ async fn snow_changes_before(
             i.get("sys_id").and_then(|v| v.as_str()) == Some(id.as_str())
                 || i.get("number").and_then(|v| v.as_str()) == Some(id.as_str())
         })
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let ticket: estatetrace_integrations::SnTicket =
-        serde_json::from_value(incident).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let lookback = q.lookback_hours.unwrap_or(48);
+        .ok_or(StatusCode::NOT_FOUND)
+        .map_err(status_json)?;
+    let ticket: estatetrace_integrations::SnTicket = serde_json::from_value(incident)
+        .map_err(|_| status_json(StatusCode::BAD_REQUEST))?;
     let result = client
         .changes_before_incident(&ticket, lookback, Utc::now())
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|_| status_json(StatusCode::BAD_GATEWAY))?;
     db::save_incident_lookup(
         &state.pool,
         &ticket.sys_id,
@@ -5149,6 +5157,26 @@ mod a1_http_tests {
         assert_eq!(now["servicenow"]["instance_url"], "https://example.service-now.com");
         assert_eq!(now["chat"]["gateway_url"], "https://gateway.example");
         assert_eq!(now["chat_history_enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn l1_changes_before_rejects_out_of_range_lookback() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let app = router(state);
+        for bad in ["0", "721", "-5", "9999999999"] {
+            let uri = format!("/api/connectors/servicenow/incidents/abc/changes-before?lookback_hours={bad}");
+            let (s, _, out) = send(&app, "GET", &uri, None, Some(&token), None).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "lookback {bad}");
+            assert!(
+                out["error"].as_str().unwrap_or("").contains("lookback_hours"),
+                "lookback {bad}: {out}"
+            );
+        }
+        // In range gets past validation (no ServiceNow configured here -> the old 400 has no body).
+        let uri = "/api/connectors/servicenow/incidents/abc/changes-before?lookback_hours=720";
+        let (_, _, out) = send(&app, "GET", uri, None, Some(&token), None).await;
+        assert!(!out["error"].as_str().unwrap_or("").contains("lookback_hours"), "{out}");
     }
 
     #[tokio::test]
