@@ -205,6 +205,29 @@ fn cmd_quote(arg: &str) -> String {
     out
 }
 
+/// L10: no `.unwrap()`, `.expect(` or `panic!(` in non-test code of this crate.
+#[cfg(test)]
+mod no_panic_tests {
+    fn non_test(src: &str, marker: &str) -> String {
+        src.split(marker).next().unwrap_or(src).to_string()
+    }
+
+    #[test]
+    fn l10_no_unwrap_expect_or_panic_in_non_test_code() {
+        let sources = [
+            ("collector.rs", non_test(include_str!("collector.rs"), "#[cfg(test)]")),
+            ("discovery.rs", non_test(include_str!("discovery.rs"), "#[cfg(test)]")),
+            ("network.rs", non_test(include_str!("network.rs"), "#[cfg(test)]")),
+            ("lib.rs", non_test(include_str!("lib.rs"), "/// L10: no")),
+        ];
+        for (name, src) in sources {
+            for banned in [".unwrap()", ".expect(", "panic!("] {
+                assert!(!src.contains(banned), "{name} contains {banned}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod cmd_quote_tests {
     use super::*;

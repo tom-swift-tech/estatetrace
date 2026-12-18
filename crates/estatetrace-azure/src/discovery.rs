@@ -117,7 +117,7 @@ async fn fetch_all_subscription_meta() -> Result<std::collections::HashMap<Strin
 
     let mut out = std::collections::HashMap::new();
     let mut uri = "https://management.azure.com/subscriptions?api-version=2022-12-01".to_string();
-    for _ in 0..20 {
+    for page_idx in 0..SUB_PAGE_CAP {
         let page: SubList = az_json(&["rest", "--method", "get", "--uri", &uri, "-o", "json"]).await?;
         for s in page.value.unwrap_or_default() {
             out.insert(
@@ -128,12 +128,49 @@ async fn fetch_all_subscription_meta() -> Result<std::collections::HashMap<Strin
                 ),
             );
         }
-        match page.next_link {
-            Some(next) if !next.is_empty() => uri = next,
-            _ => break,
+        match next_page_uri(page.next_link, page_idx)? {
+            Some(next) => uri = next,
+            None => break,
         }
     }
     Ok(out)
+}
+
+/// Max subscription-list pages followed.
+const SUB_PAGE_CAP: usize = 20;
+
+/// The next page to fetch, or `None` when the list is complete. A nextLink still
+/// present on the last allowed page is an error, so a truncated list is never
+/// returned as if complete (the caller then reports metadata as unread).
+fn next_page_uri(next_link: Option<String>, page_idx: usize) -> Result<Option<String>> {
+    match next_link {
+        Some(next) if !next.is_empty() => {
+            if page_idx + 1 >= SUB_PAGE_CAP {
+                Err(anyhow::anyhow!(
+                    "subscription list has more than {SUB_PAGE_CAP} pages; refusing a partial list"
+                ))
+            } else {
+                Ok(Some(next))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l7c_next_link_at_page_cap_is_an_error() {
+        assert!(next_page_uri(Some("https://next".into()), SUB_PAGE_CAP - 1).is_err());
+        assert_eq!(
+            next_page_uri(Some("https://next".into()), 3).unwrap(),
+            Some("https://next".to_string())
+        );
+        assert_eq!(next_page_uri(None, SUB_PAGE_CAP - 1).unwrap(), None);
+        assert_eq!(next_page_uri(Some(String::new()), 0).unwrap(), None);
+    }
 }
 
 /// Well-known offer / quota suggestions for exclusion rules.

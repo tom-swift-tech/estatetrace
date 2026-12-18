@@ -3,6 +3,21 @@ mod tests {
     use crate::chat::ApprovedChatContext;
     use serde_json::json;
 
+    /// L10: no `.unwrap()`, `.expect(` or `panic!(` in non-test code.
+    #[test]
+    fn l10_no_unwrap_expect_or_panic_in_non_test_code() {
+        for (name, src) in [
+            ("chat.rs", include_str!("chat.rs")),
+            ("servicenow.rs", include_str!("servicenow.rs")),
+            ("credentials.rs", include_str!("credentials.rs")),
+        ] {
+            let non_test = src.split("#[cfg(test)]").next().unwrap_or(src);
+            for banned in [".unwrap()", ".expect(", "panic!("] {
+                assert!(!non_test.contains(banned), "{name} contains {banned}");
+            }
+        }
+    }
+
     // Mirror redact behavior via ask payload construction invariants.
     #[test]
     fn ac08_default_excludes_ticket_notes() {
