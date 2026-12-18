@@ -32,9 +32,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      # Report-only for now: warnings do not fail the build until the backlog is clean.
+      # Warnings fail the build (-D warnings); the backlog is clean as of the p3-clippy slice.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
         run: cargo test --workspace
