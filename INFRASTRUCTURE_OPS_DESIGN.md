@@ -195,7 +195,7 @@ Keep private packs, theme, instance settings, inventories and tickets outside th
 
 ### RUN-03 · Open-source and internal use
 
-The public project includes the engine, provider interfaces, conversion kit and a demo estate with fictional policies and tickets. Confirm FNF's requirements for publishing, internal software adoption, credential use and sending approved fields to its gateway before a real pilot. Keep FNF-specific content in privately managed configuration. Select the public license after clarifying ownership and contribution terms.
+The public project includes the engine, provider interfaces, conversion kit and a demo estate with fictional policies and tickets. Confirm the pilot organisation's requirements for publishing, internal software adoption, credential use and sending approved fields to its gateway before a real pilot. Keep pilot-organisation-specific content in privately managed configuration. Select the public license after clarifying ownership and contribution terms.
 
 ### Data relationships
 

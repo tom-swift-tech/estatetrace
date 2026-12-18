@@ -88,7 +88,7 @@ cargo run -p estatetrace -- backup
 
 - Local MVP only unless the user asks for HOST-01 / PROV-01.
 - Do not add Entra SSO, shared Postgres, multi-user hosting, or AWS/GCP adapters without an explicit request.
-- Keep FNF-specific content out of the public tree; demos use fictional policies/tickets.
+- Keep pilot-organisation-specific content out of the public tree; demos use fictional policies/tickets.
 
 ## Working style
 

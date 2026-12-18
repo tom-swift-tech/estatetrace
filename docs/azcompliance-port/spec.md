@@ -15,12 +15,12 @@ on the same resource.
 
 azcompliance already solves these problems in a working engine: kind-targeted checks, a richer
 operator set with Azure-default handling, scoped exception overlay, explicit coverage gaps, and
-interval-based findings. We port those mechanics, not FNF's content, so EstateTrace's compliance
+interval-based findings. We port those mechanics, not the pilot organisation's content, so EstateTrace's compliance
 results are trustworthy enough to drive the production change inbox.
 
 ## 2. Non-goals
 
-- No FNF content in the public tree: catalogs (`FNF-*`), `fnf_*` tag names, LOB names, subscription names. That material lives in the operator profile (RUN-03).
+- No pilot-organisation content in the public tree: catalogs (`<org>-*`), `<org>_*` tag names, LOB names, subscription names. That material lives in the operator profile (RUN-03).
 - No PowerShell, no static HTML render pipeline, no file-based `runs/` directory. EstateTrace keeps SQLite and the embedded UI.
 - No selective property fetching. EstateTrace needs full `properties` for property-level diffs (UI-01 resource detail).
 - No deep tier (per-resource ARM calls, such as diagnostic settings). Controls that need it are reported as coverage gaps.
@@ -335,7 +335,7 @@ pub fn compile_check_map(catalog: &Value, map: &CheckMap, settings: &CompileSett
 12. Each finding records pack revision and clause revision (AC-03).
 13. Every read (findings, queue, aging, flow, chat, export) is filtered by `resolve_effective_scope` tracked subscriptions.
 14. Interval writes for one pack in one scan are a single transaction.
-15. Public tree additions contain no `fnf_` tag names, `FNF-AZURE`/`FNF-AVD`/`FNF-AZURE-CONTAINER-APPS` catalog IDs, or LOB names.
+15. Public tree additions contain no `<org>_` tag names, `<org>-AZURE`/`<org>-AVD`/`<org>-AZURE-CONTAINER-APPS` catalog IDs, or LOB names.
 16. Every regex in a pack or rule compiles at validation time. Packs with an invalid pattern are rejected, not skipped at runtime.
 
 ## 6. Acceptance criteria
@@ -401,7 +401,7 @@ Phase 7: check-map compile
 - AC-P7-2. A binding with 2 variants compiles to `<id>/<suffix>` controls with their own severity and filter.
 - AC-P7-3. An unknown `resource_kind` or missing `expected_setting` gives an error issue. `verified: false` gives a warning and `status: provisional` on every control.
 - AC-P7-4. The compiled pack passes `validate_pack` and can be imported through `/api/packs`.
-- Cross-cutting: `cargo test --workspace` green. `rg -n "fnf_|FNF-AZURE|FNF-AVD" crates kits fixtures ui/src` returns no lines added by this work.
+- Cross-cutting: `cargo test --workspace` green. `rg -ni "fnf" crates kits fixtures ui/src docs` returns no lines added by this work.
 
 ## 7. Failure modes
 

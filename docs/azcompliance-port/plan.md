@@ -1,7 +1,7 @@
 # Plan: Port the azcompliance evaluation engine
 
 > **Status (2026-11-25):** P0–P7 implemented and merged on `port/base`. 174 tests pass, the UI
-> builds and there are no clippy errors. Task 7.4 (private parity run against the FNF catalogs)
+> builds and there are no clippy errors. Task 7.4 (private parity run against the pilot organisation's catalogs)
 > is operator-run and not done. Migration numbers as shipped: 002 coverage_gaps,
 > 003 exception_scope, 004 classification, 005 observation_arm_meta, 006 findings. Deviations
 > are recorded in the merge commits and team reports. Follow-ups:
@@ -41,7 +41,7 @@ Releasable checkpoints: **A = P0–P3** (trustworthy findings), **B = +P4/P5**, 
 | # | Task | Files | Verifies |
 | --- | --- | --- | --- |
 | 1.1 | Add `regex` to the workspace and the policy crate. | `Cargo.toml`, `crates/estatetrace-policy/Cargo.toml` | — |
-| 1.2 | Write `kits/policy-authoring/resource_kinds.yaml` with the generic Azure kinds from azcompliance `catalogs/maps/resource_kinds.yaml`. Remove anything FNF-specific. Add `kinds.rs` with `ResourceKinds`, `resolve`, `matches` and `builtin_resource_kinds()`. | new `crates/estatetrace-policy/src/kinds.rs` | unit test that it parses; `function_app` filter test |
+| 1.2 | Write `kits/policy-authoring/resource_kinds.yaml` with the generic Azure kinds from azcompliance `catalogs/maps/resource_kinds.yaml`. Remove anything specific to the pilot organisation. Add `kinds.rs` with `ResourceKinds`, `resolve`, `matches` and `builtin_resource_kinds()`. | new `crates/estatetrace-policy/src/kinds.rs` | unit test that it parses; `function_app` filter test |
 | 1.3 | Pack types: `Target`, `Check` (untagged), `Leaf`, `Operator`, `WhereClause`, `ContextField`, `NotEvaluated`, `GapCategory`, `ControlMode`, `Lane`, `ControlStatus`. `AppliesTo` accepts both legacy `environment` and `environments`. Keep `manual`, mapped to `not_evaluated`. | `pack.rs` | serde round-trip tests; the pilot pack still parses |
 | 1.4 | `validate_pack`: check operator arguments (`order` for ordinal, `min/max`, `where`), compile every regex, resolve every `resource_kind`, require `targets` or `check` or `not_evaluated`, and return `LintIssue`s. | `pack.rs` | AC-P1-11 |
 | 1.5 | Port `Test-LeafCore`, `Test-Check`, `Test-WhereItem` and `Test-ValueEqual` from `AzCompliance.Evaluate.psm1:84-288` into `evaluate_check`. Use the same detail strings, the `when_absent` suffix, `context` appending, `all_of` aggregation (fail wins over unknown, deduplicated details) and a regex cache. The existing six operators keep their current semantics (invariant 6). | `evaluator.rs` | AC-P1-4..7, AC-P1-10 |
@@ -89,7 +89,7 @@ Releasable checkpoints: **A = P0–P3** (trustworthy findings), **B = +P4/P5**, 
 | 4.3 | New rule kinds, ported from `Resolve-SubscriptionEnvironment`, `Resolve-BusinessServiceEnvironment` and `Resolve-ResourceEnvironment`, using `ClassifyInput` and `source`. Patterns use non-lookaround boundaries. Seed default rules (priorities: nonprod > prod > dev > test-family > sandbox) via a "Load suggested rules" button, never automatically. | `classification.rs`, `api.rs`, `Settings.tsx` | AC-P4-1..4 |
 | 4.4 | `OwnershipConfig` in `SettingsDoc`; `derive_ownership` is a port of `Get-OwnershipValue`, the `undefined` cleanup and LOB rollup. Apply it at read time so a config change needs no rescan. | `classification.rs`, `views.rs` | AC-P4-5 |
 | 4.5 | Inbox `application`/`owner` filters and `group_by`. Add a data-quality panel: counts by classification `source`, and subscriptions with no environment token (port of `run_fact` kinds `environment_source` and `no_environment_token`). | `api.rs`, `Inbox.tsx`, `Compliance.tsx` | AC-P4-6 |
-| 4.6 | Private FNF settings (tag names, LOB names, business-service map) go in the operator profile's settings, documented in a private-config README. Nothing goes in `fixtures/`. | profile docs only | invariant 15 |
+| 4.6 | Private pilot-organisation settings (tag names, LOB names, business-service map) go in the operator profile's settings, documented in a private-config README. Nothing goes in `fixtures/`. | profile docs only | invariant 15 |
 
 ## P5: Collection guards and joins
 
@@ -113,13 +113,13 @@ Releasable checkpoints: **A = P0–P3** (trustworthy findings), **B = +P4/P5**, 
 | 7.1 | `compile.rs`: port `ConvertFrom-PolicyCatalog`, `ConvertTo-PolicyTargets` and `ConvertTo-CheckLeaf` (`AzCompliance.Catalog.psm1:657-890`). Covers variants, `expected_setting` → `named_values`, `suppress`, `check_overrides` with the reason kept on the control, the every-control-accounted lint, and `verified` → `status`. | `crates/estatetrace-policy/src/compile.rs` | AC-P7-1..4 |
 | 7.2 | Add `POST /api/packs/compile`. The Packs page gets a "Catalog + check map" import tab that shows lint issues, then imports. | `api.rs`, `Packs.tsx` | AC-P7-4 |
 | 7.3 | Fictional fixture: `kits/policy-authoring/examples/check_map/` with a 3-control catalog and a map that uses variants. | kit | AC-P7-1..2 |
-| 7.4 | Operator task, outside the repo: run the compile against the three FNF catalogs and check maps in the private profile, then compare outcome counts with azcompliance run `20261117-174227` as a parity check. Record the differences. | private | parity report |
+| 7.4 | Operator task, outside the repo: run the compile against the three pilot-organisation catalogs and check maps in the private profile, then compare outcome counts with azcompliance run `20261117-174227` as a parity check. Record the differences. | private | parity report |
 
 ## Validation (end of each checkpoint)
 
 1. `cargo test --workspace`, plus `npm run build` in `ui/`.
 2. The ACs listed for the phases in the checkpoint.
-3. `rg -n "fnf_|FNF-AZURE|FNF-AVD" crates kits fixtures ui/src` shows no new hits.
+3. `rg -ni "fnf" crates kits fixtures ui/src docs` shows no new hits.
 4. Checkpoint A: a manual nonprod scan twice, confirming the interval count is stable and the inbox triage is per control.
 5. After P7: the parity report against azcompliance (7.4). Explain every count difference over 1%, or fix it.
 
