@@ -1,5 +1,6 @@
 mod api;
 mod backup;
+mod estate;
 mod network;
 mod profile;
 mod scan;
@@ -7,6 +8,7 @@ mod scheduler;
 mod state;
 mod static_files;
 mod theme;
+mod xlsx;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};

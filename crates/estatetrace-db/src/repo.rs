@@ -565,6 +565,66 @@ pub async fn list_latest_resources(pool: &SqlitePool) -> Result<Vec<ResourceObse
     Ok(rows.into_iter().map(map_obs).collect())
 }
 
+/// Latest observation of every resource without `properties` (returned as `{}`): the estate
+/// views read names, types and tags only, and properties can be many KB per resource.
+pub async fn list_latest_resources_slim(pool: &SqlitePool) -> Result<Vec<ResourceObservation>> {
+    let rows = sqlx::query_as::<_, ObservationRow>(
+        "SELECT o.id, o.provider, o.resource_id, o.tenant_id, o.subscription_id, o.resource_type, o.name,
+                o.location, o.resource_group, o.tags_json, '{}', o.scan_id, o.observation_time,
+                o.evidence_available, o.lifecycle_epoch, '{}'
+         FROM latest_resources l
+         JOIN resource_observations o ON o.id = l.observation_id
+         ORDER BY o.name",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(map_obs).collect())
+}
+
+/// One `scan_runs` row, for the data-freshness view.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ScanRunInfo {
+    pub id: String,
+    pub source: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub completeness: String,
+    pub error: Option<String>,
+}
+
+/// For one scan source: the newest run that finished `complete` or `partial` (the data the
+/// views show), and the newest run of any state (so a failed or running attempt is visible).
+pub async fn scan_run_status(
+    pool: &SqlitePool,
+    source: &str,
+) -> Result<(Option<ScanRunInfo>, Option<ScanRunInfo>)> {
+    type Row = (String, String, String, Option<String>, String, Option<String>);
+    let to_info = |(id, source, started_at, finished_at, completeness, error): Row| ScanRunInfo {
+        id,
+        source,
+        started_at,
+        finished_at,
+        completeness,
+        error,
+    };
+    let last_success: Option<Row> = sqlx::query_as(
+        "SELECT id, source, started_at, finished_at, completeness, error FROM scan_runs
+         WHERE source = ? AND finished_at IS NOT NULL AND completeness IN ('complete', 'partial')
+         ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(source)
+    .fetch_optional(pool)
+    .await?;
+    let last_attempt: Option<Row> = sqlx::query_as(
+        "SELECT id, source, started_at, finished_at, completeness, error FROM scan_runs
+         WHERE source = ? ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(source)
+    .fetch_optional(pool)
+    .await?;
+    Ok((last_success.map(to_info), last_attempt.map(to_info)))
+}
+
 /// Row shape of the latest-observation join (`latest_resources` x `resource_observations`).
 type ObservationRow = (
     String,

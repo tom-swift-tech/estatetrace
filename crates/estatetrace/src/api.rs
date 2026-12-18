@@ -42,6 +42,10 @@ pub fn router(state: AppState) -> Router {
         .route("/scope/suggestions", get(suggestions))
         .route("/scan", post(trigger_scan))
         .route("/resources", get(list_resources))
+        .route("/freshness", get(crate::estate::freshness))
+        .route("/estate", get(crate::estate::estate))
+        .route("/estate/violations", get(crate::estate::violations))
+        .route("/estate/export.xlsx", get(crate::estate::export_xlsx))
         .route("/resources/{id}/timeline", get(resource_timeline))
         .route("/changes", get(list_changes))
         .route("/coverage", get(coverage))
@@ -182,7 +186,7 @@ fn is_loopback_host_header(host: &str, expected_port: Option<u16>) -> bool {
     is_loopback_origin_for_port(&url, expected_port)
 }
 
-fn require_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
+pub(crate) fn require_session(state: &AppState, headers: &HeaderMap) -> Result<(), StatusCode> {
     let token = headers
         .get("x-session-token")
         .and_then(|v| v.to_str().ok())
@@ -584,7 +588,7 @@ async fn resource_timeline(
 }
 
 /// Case-insensitive membership in the tracked subscription list (invariant 13).
-fn in_scope(tracked: &[String], subscription_id: &str) -> bool {
+pub(crate) fn in_scope(tracked: &[String], subscription_id: &str) -> bool {
     tracked.iter().any(|t| t.eq_ignore_ascii_case(subscription_id))
 }
 
@@ -1589,7 +1593,7 @@ async fn classification_quality(
 
 /// Classification inputs loaded once per request: rules, subscription names, RG tags and
 /// the ownership config. Ownership is derived at read time, so a config change needs no rescan.
-struct ClassCtx {
+pub(crate) struct ClassCtx {
     rules: Vec<ClassificationRule>,
     sub_names: std::collections::HashMap<String, String>,
     rg_tags: std::collections::HashMap<(String, String), Value>,
@@ -1597,7 +1601,7 @@ struct ClassCtx {
 }
 
 impl ClassCtx {
-    async fn load(state: &AppState) -> Self {
+    pub(crate) async fn load(state: &AppState) -> Self {
         let rules = db::list_classification_rules(&state.pool)
             .await
             .unwrap_or_default();
@@ -1648,7 +1652,7 @@ impl ClassCtx {
         }
     }
 
-    fn classify(&self, obs: &ResourceObservation) -> ClassificationResult {
+    pub(crate) fn classify(&self, obs: &ResourceObservation) -> ClassificationResult {
         classify(&self.input(obs), &self.rules)
     }
 
