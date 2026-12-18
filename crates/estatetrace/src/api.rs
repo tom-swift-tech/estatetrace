@@ -93,6 +93,8 @@ pub fn router(state: AppState) -> Router {
         .route("/network/scan", post(trigger_network_scan))
         .route("/network/reevaluate", post(trigger_network_reevaluate))
         .route("/network/exposure", get(get_network_exposure))
+        // L9: an unknown /api path is a JSON 404, never the SPA index.html.
+        .fallback(api_not_found)
         .with_state(state.clone());
 
     let bind_port = state.bind_port;
@@ -113,6 +115,39 @@ pub fn router(state: AppState) -> Router {
         // H1: DNS-rebinding guard. Outside CORS so a rebound Host is refused before any
         // handler (API or static) runs.
         .layer(middleware::from_fn_with_state(bind_port, host_guard))
+        // L9: outermost, so even the host guard's 403 carries the headers.
+        .layer(middleware::from_fn(security_headers))
+}
+
+async fn api_not_found() -> (StatusCode, Json<Value>) {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" })))
+}
+
+/// Content-Security-Policy for the embedded UI. Derived from the built `ui/dist`
+/// (index.html + assets): one external module script and one external stylesheet, both
+/// same-origin; no inline `<script>`/`<style>`, no `style=` attributes in the HTML, no
+/// data:/blob: URLs and no third-party hosts. React applies `style` props through the CSSOM,
+/// which CSP does not block, so `'unsafe-inline'` is deliberately NOT granted. `connect-src`
+/// falls back to `default-src 'self'` (same-origin API calls only). The dev placeholder page
+/// shown when the UI is not built uses an inline `<style>` and will render unstyled under
+/// this policy; that page is a build hint, not a product surface.
+const CONTENT_SECURITY_POLICY: &str =
+    "default-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
+
+/// Adds the fixed hardening headers to every response (L9).
+async fn security_headers(req: Request, next: Next) -> Response {
+    use axum::http::header::{HeaderName, HeaderValue};
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        ("content-security-policy", CONTENT_SECURITY_POLICY),
+    ] {
+        h.insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    res
 }
 
 /// DNS-rebinding guard (H1): a `Host` header that is not an exact loopback authority
@@ -5220,6 +5255,44 @@ mod a1_http_tests {
             let (s, _, out) = send(&app, "POST", uri, None, Some(&token), Some(json!({}))).await;
             assert_eq!(s, StatusCode::CONFLICT, "{uri}");
             assert_eq!(out["error"], "scan already running", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn l9_every_response_carries_security_headers() {
+        let app = router(state_in().await);
+        let cases = [
+            ("/api/health", None, StatusCode::OK),
+            ("/", None, StatusCode::OK),
+            ("/assets/nonexistent.js", None, StatusCode::OK),
+            ("/api/health", Some("evil.example"), StatusCode::FORBIDDEN),
+            ("/api/no-such-route", None, StatusCode::NOT_FOUND),
+        ];
+        for (uri, host, want) in cases {
+            let (s, h, _) = send(&app, "GET", uri, host, None, None).await;
+            assert_eq!(s, want, "{uri}");
+            let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            assert_eq!(get("x-content-type-options"), "nosniff", "{uri}");
+            assert_eq!(get("x-frame-options"), "DENY", "{uri}");
+            assert_eq!(get("referrer-policy"), "no-referrer", "{uri}");
+            assert!(
+                get("content-security-policy")
+                    .starts_with("default-src 'self'; frame-ancestors 'none'"),
+                "{uri}: {}",
+                get("content-security-policy")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn l9_unknown_api_path_is_json_404_not_the_spa() {
+        let app = router(state_in().await);
+        for uri in ["/api/no-such-route", "/api/nested/missing/path"] {
+            let (s, h, body) = send(&app, "GET", uri, None, None, None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(body["error"], "not found", "{uri}");
+            let ct = h.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
+            assert!(ct.starts_with("application/json"), "{uri}: {ct}");
         }
     }
 
