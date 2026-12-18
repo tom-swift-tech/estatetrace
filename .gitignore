@@ -12,3 +12,8 @@ ui/dist
 *.zip
 Thumbs.db
 .claude/worktrees/
+
+# Review/fix working files (contain unpatched finding detail; repo is public)
+tasks/review-*.md
+tasks/*-spec.md
+tickets/

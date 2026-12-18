@@ -109,3 +109,12 @@ cargo run -p estatetrace -- backup
 | AC-06 | Theme, backup/restore, disconnected connectors |
 
 Fixture-backed unit/integration tests live under `crates/*/src/*_tests.rs`, `crates/*/tests/`, and `fixtures/`. Manual Azure/ServiceNow pilot steps remain operator-run against real (nonprod) instances.
+
+## Surfaces
+
+```
+client_engine: other   # React + Vite SPA, embedded via rust-embed
+client_root:   ui/
+server_root:   crates/
+contract_root: crates/estatetrace-core/
+```
