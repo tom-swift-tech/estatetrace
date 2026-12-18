@@ -1,7 +1,7 @@
 use crate::credentials::{delete_secret, read_secret, snow_account, store_secret};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -906,9 +906,39 @@ fn priority_label_match(configured: &str, actual: &str) -> bool {
         || (c == "2" && (a == "p2" || a == "high"))
 }
 
+const TZ_FALLBACK: &str = "UTC (fallback)";
+
+/// The machine's IANA zone name, or `"UTC (fallback)"` (with a warning) when it
+/// cannot be read or chrono-tz does not know it. `local_day_bounds` treats an
+/// unparseable name as UTC, so the label tells the operator which zone applied.
 fn local_tz_name() -> String {
-    // Best-effort: use system offset label; operators can override in settings.
-    "local".into()
+    tz_name_or_fallback(iana_time_zone::get_timezone().map_err(|e| e.to_string()))
+}
+
+fn tz_name_or_fallback(detected: std::result::Result<String, String>) -> String {
+    match detected {
+        Ok(name) if name.parse::<Tz>().is_ok() => name,
+        Ok(name) => {
+            warn!("system time zone {name:?} is not a known IANA zone; using UTC");
+            TZ_FALLBACK.into()
+        }
+        Err(e) => {
+            warn!("cannot read system time zone ({e}); using UTC");
+            TZ_FALLBACK.into()
+        }
+    }
+}
+
+/// First valid instant of `day` in `tz`. When local 00:00 is skipped by a DST gap
+/// (e.g. America/Havana), step forward a minute at a time to the first instant
+/// that exists; a gap never lasts a whole day.
+fn local_midnight(tz: Tz, day: NaiveDate) -> Option<DateTime<Utc>> {
+    let midnight = day.and_time(NaiveTime::MIN);
+    (0..=24 * 60).find_map(|m| {
+        tz.from_local_datetime(&(midnight + Duration::minutes(m)))
+            .earliest()
+            .map(|d| d.with_timezone(&Utc))
+    })
 }
 
 pub fn local_day_bounds(now: DateTime<Utc>, tz_name: &str) -> (DateTime<Utc>, DateTime<Utc>) {
@@ -916,21 +946,13 @@ pub fn local_day_bounds(now: DateTime<Utc>, tz_name: &str) -> (DateTime<Utc>, Da
         let local = now.with_timezone(&tz);
         let day = local.date_naive();
         let next_day = day.succ_opt().unwrap_or(day);
-        let start = tz
-            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
-            .earliest()
-            .map(|d| d.with_timezone(&Utc));
-        let end = tz
-            .from_local_datetime(&next_day.and_hms_opt(0, 0, 0).unwrap())
-            .earliest()
-            .map(|d| d.with_timezone(&Utc));
-        if let (Some(s), Some(e)) = (start, end) {
+        if let (Some(s), Some(e)) = (local_midnight(tz, day), local_midnight(tz, next_day)) {
             return (s, e);
         }
     }
     // Fallback: UTC midnight
     let day = now.date_naive();
-    let start = Utc.from_utc_datetime(&day.and_hms_opt(0, 0, 0).unwrap());
+    let start = Utc.from_utc_datetime(&day.and_time(NaiveTime::MIN));
     (start, start + Duration::days(1))
 }
 
@@ -1349,6 +1371,29 @@ mod tests {
         assert!(hit_page_cap(200, 10, 10), "last allowed page still full");
         assert!(!hit_page_cap(199, 10, 10));
         assert!(!hit_page_cap(200, 3, 10), "stopped early is not truncation");
+    }
+
+    #[test]
+    fn m13_local_tz_name_is_never_the_placeholder_local() {
+        assert_ne!(local_tz_name(), "local");
+    }
+
+    #[test]
+    fn m13_local_midnight_in_dst_gap_is_first_valid_instant() {
+        // Havana springs forward at 2026-03-08 00:00 CST (UTC-5) -> 01:00 CDT (UTC-4),
+        // so local 00:00 does not exist. The day starts at 01:00 CDT = 05:00 UTC and
+        // the next local midnight (03-09 00:00 CDT) is 04:00 UTC.
+        let refresh = Utc.with_ymd_and_hms(2026, 3, 8, 15, 0, 0).unwrap();
+        let (start, end) = local_day_bounds(refresh, "America/Havana");
+        assert_eq!(start, Utc.with_ymd_and_hms(2026, 3, 8, 5, 0, 0).unwrap());
+        assert_eq!(end, Utc.with_ymd_and_hms(2026, 3, 9, 4, 0, 0).unwrap());
+    }
+
+    #[test]
+    fn m13_tz_name_falls_back_to_labelled_utc() {
+        assert_eq!(tz_name_or_fallback(Ok("Europe/London".into())), "Europe/London");
+        assert_eq!(tz_name_or_fallback(Ok("Not/AZone".into())), "UTC (fallback)");
+        assert_eq!(tz_name_or_fallback(Err("no tz".into())), "UTC (fallback)");
     }
 
     #[test]
