@@ -462,15 +462,6 @@ impl ServiceNowClient {
             (None, None) => (None, None),
         };
 
-        if anchor.is_none() {
-            return Ok(json!({
-                "anchor": null,
-                "anchor_source": null,
-                "message": "Incident start unavailable.",
-                "completed": [],
-                "implementing_at_start": [],
-            }));
-        }
         let Some(anchor) = anchor else {
             return Ok(json!({
                 "anchor": null,
@@ -482,13 +473,17 @@ impl ServiceNowClient {
         };
         let lookback_start = anchor - Duration::hours(lookback_hours);
 
+        // Never run an unscoped change query: it would return every change in the window.
+        if let Some(message) = changes_scope_gap(incident) {
+            return Ok(scope_unavailable_result(anchor, anchor_source, message));
+        }
         let query = build_changes_before_query(incident, lookback_start, anchor)?;
 
         let mut coverage_status = "complete".to_string();
         let mut rows = match self.get_paginated("change_request", &query, 10).await {
             Ok((d, truncated)) => {
                 if truncated {
-                    coverage_status = "partial_truncated".to_string();
+                    add_partial_reason(&mut coverage_status, "partial_truncated");
                 }
                 d
             }
@@ -512,7 +507,10 @@ impl ServiceNowClient {
             if !ci.is_empty() {
                 let affected_q = task_ci_query(ci)?;
                 match self.get_paginated("task_ci", &affected_q, 5).await {
-                    Ok((task_ci_rows, _)) => {
+                    Ok((task_ci_rows, task_ci_truncated)) => {
+                        if task_ci_truncated {
+                            add_partial_reason(&mut coverage_status, "partial_truncated");
+                        }
                         affected_change_ids = extract_task_ci_ids(&task_ci_rows);
                         if !affected_change_ids.is_empty() {
                             let existing_ids: HashSet<String> = rows
@@ -534,8 +532,10 @@ impl ServiceNowClient {
                                     Ok((extra, _)) => rows.extend(extra),
                                     Err(e) => {
                                         warn!("affected-item change_request fetch failed: {e}");
-                                        coverage_status =
-                                            "partial_affected_items_unavailable".to_string();
+                                        add_partial_reason(
+                                            &mut coverage_status,
+                                            "partial_affected_items_unavailable",
+                                        );
                                     }
                                 }
                             }
@@ -543,7 +543,10 @@ impl ServiceNowClient {
                     }
                     Err(e) => {
                         warn!("affected-item (task_ci) lookup denied or unavailable: {e}");
-                        coverage_status = "partial_affected_items_unavailable".to_string();
+                        add_partial_reason(
+                            &mut coverage_status,
+                            "partial_affected_items_unavailable",
+                        );
                     }
                 }
             }
@@ -705,6 +708,49 @@ fn classify_changes_before_incident_with_affected(
     })
 }
 
+/// Record a partial-coverage reason without dropping an earlier one: the first reason keeps
+/// its name, later distinct reasons are appended with `+`.
+fn add_partial_reason(status: &mut String, reason: &str) {
+    if status == "complete" {
+        *status = reason.to_string();
+    } else if !status.split('+').any(|r| r == reason) {
+        status.push('+');
+        status.push_str(reason);
+    }
+}
+
+/// Why a scoped change query cannot be built for this incident, or None when it can.
+/// A cached incident may name a CI or service without carrying its sys_id (rows cached before
+/// the sys_id fields existed); the display name is never a safe query value.
+fn changes_scope_gap(incident: &SnTicket) -> Option<&'static str> {
+    let named = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+    let has_id = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+    let ci_missing = named(&incident.configuration_item) && !has_id(&incident.configuration_item_sys_id);
+    let svc_missing = named(&incident.service) && !has_id(&incident.service_sys_id);
+    if ci_missing || svc_missing {
+        return Some("CI id unavailable, refresh queues");
+    }
+    if !has_id(&incident.configuration_item_sys_id) && !has_id(&incident.service_sys_id) {
+        return Some("Incident names no CI or service, so changes cannot be scoped.");
+    }
+    None
+}
+
+fn scope_unavailable_result(
+    anchor: DateTime<Utc>,
+    anchor_source: Option<&str>,
+    message: &str,
+) -> Value {
+    json!({
+        "anchor": anchor,
+        "anchor_source": anchor_source,
+        "coverage": "partial_ci_id_unavailable",
+        "message": message,
+        "completed": [],
+        "implementing_at_start": [],
+    })
+}
+
 fn build_changes_before_query(
     incident: &SnTicket,
     lookback_start: DateTime<Utc>,
@@ -718,11 +764,10 @@ fn build_changes_before_query(
     if let Some(ref svc) = incident.service_sys_id {
         scope_clauses.push(format!("business_service={}", validate_sys_id(svc)?));
     }
-    let prefix = if scope_clauses.is_empty() {
-        String::new()
-    } else {
-        format!("{}^", scope_clauses.join("^OR"))
-    };
+    if scope_clauses.is_empty() {
+        return Err(anyhow!("refusing an unscoped change query"));
+    }
+    let prefix = format!("{}^", scope_clauses.join("^OR"));
     let start_s = fmt_snow(lookback_start);
     let anchor_s = fmt_snow(anchor);
     // Repeat scope clauses on every ^NQ branch because ^NQ splits top-level OR queries in ServiceNow.
@@ -1336,11 +1381,38 @@ mod tests {
         let q = build_changes_before_query(&inc, anchor - Duration::hours(48), anchor).unwrap();
         assert!(q.contains(&format!("cmdb_ci={CI_A}^ORbusiness_service={SVC_A}^")), "{q}");
         assert!(!q.contains("Payments"), "{q}");
-        // Without a sys_id there is no reference clause at all (never a display name).
+        // Without a sys_id there is no query at all (never a display name, never unscoped).
         let bare = incident_with_refs("Payments DB", None, "Payments", None);
-        let q2 = build_changes_before_query(&bare, anchor - Duration::hours(48), anchor).unwrap();
-        assert!(!q2.contains("Payments"), "{q2}");
-        assert!(!q2.contains("cmdb_ci="), "{q2}");
+        assert!(build_changes_before_query(&bare, anchor - Duration::hours(48), anchor).is_err());
+    }
+
+    // R3: an incident cached before the sys_id fields existed must not widen to every change.
+    #[test]
+    fn r3_missing_sys_id_is_reported_not_queried() {
+        let legacy = incident_with_refs("Payments DB", None, "Payments", None);
+        assert_eq!(changes_scope_gap(&legacy), Some("CI id unavailable, refresh queues"));
+        // A CI sys_id alone does not cover a named service whose id is missing.
+        let half = incident_with_refs("Payments DB", Some(CI_A), "Payments", None);
+        assert_eq!(changes_scope_gap(&half), Some("CI id unavailable, refresh queues"));
+        let ok = incident_with_refs("Payments DB", Some(CI_A), "Payments", Some(SVC_A));
+        assert_eq!(changes_scope_gap(&ok), None);
+        let anchor = Utc.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap();
+        let v = scope_unavailable_result(anchor, Some("impact_start"), "CI id unavailable, refresh queues");
+        assert_eq!(v["coverage"], "partial_ci_id_unavailable");
+        assert_eq!(v["completed"], json!([]));
+        assert_eq!(v["message"], "CI id unavailable, refresh queues");
+    }
+
+    // R4: truncation and a later partial reason must both survive.
+    #[test]
+    fn r4_partial_reasons_accumulate() {
+        let mut s = "complete".to_string();
+        add_partial_reason(&mut s, "partial_truncated");
+        assert_eq!(s, "partial_truncated");
+        add_partial_reason(&mut s, "partial_affected_items_unavailable");
+        assert_eq!(s, "partial_truncated+partial_affected_items_unavailable");
+        add_partial_reason(&mut s, "partial_truncated");
+        assert_eq!(s, "partial_truncated+partial_affected_items_unavailable");
     }
 
     #[test]

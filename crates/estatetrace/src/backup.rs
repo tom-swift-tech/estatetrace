@@ -136,23 +136,57 @@ pub fn restore_backup(archive: &Path, dest_profile: &Path) -> Result<()> {
     std::fs::copy(&staged_db, &checked_db)?;
     check_sqlite_integrity(&checked_db)?;
 
-    // Validation passed: from here on the destination is modified.
+    // Validation passed. Phase 1 only adds new, uniquely named temp files next to their final
+    // paths, so any failure here (disk full, a path that cannot be created) leaves every live
+    // file and the sidecars exactly as they were.
     std::fs::create_dir_all(dest_profile)?;
-    // Remove stale SQLite WAL/SHM sidecars so they cannot corrupt a restored database.
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new(); // (temp, final)
+    if let Err(e) = copy_staged_to_temps(staging.path(), dest_profile, &mut planned) {
+        for (tmp, _) in &planned {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(e);
+    }
+    // Phase 2: remove stale SQLite WAL/SHM sidecars so they cannot corrupt a restored database.
     for sidecar in ["estatetrace.db-wal", "estatetrace.db-shm"] {
         let p = dest_profile.join(sidecar);
         if p.exists() {
             let _ = std::fs::remove_file(p);
         }
     }
-    for staged in walkdir(staging.path())? {
-        let rel = staged.strip_prefix(staging.path())?;
+    // Phase 3: rename each temp over its live file. Not atomic as a set: a rename failing midway
+    // leaves the files already renamed restored and the rest old. Each rename is atomic per file
+    // and cannot fail for lack of space, so the window is small but not zero.
+    for (i, (tmp, dest)) in planned.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, dest) {
+            for (rest, _) in &planned[i..] {
+                let _ = std::fs::remove_file(rest);
+            }
+            return Err(anyhow::Error::new(e).context(format!("restore {}", dest.display())));
+        }
+    }
+    Ok(())
+}
+
+/// Copy every staged file to a unique temp name beside its destination.
+fn copy_staged_to_temps(
+    staging: &Path,
+    dest_profile: &Path,
+    planned: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<()> {
+    for (n, staged) in walkdir(staging)?.into_iter().enumerate() {
+        let rel = staged.strip_prefix(staging)?;
         let outpath = dest_profile.join(rel);
         if let Some(parent) = outpath.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&staged, &outpath)
-            .with_context(|| format!("restore {}", outpath.display()))?;
+        let file_name = outpath
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tmp = outpath.with_file_name(format!("{file_name}.restore-{}-{n}.tmp", std::process::id()));
+        planned.push((tmp.clone(), outpath.clone()));
+        std::fs::copy(&staged, &tmp).with_context(|| format!("restore {}", outpath.display()))?;
     }
     Ok(())
 }
@@ -412,5 +446,26 @@ mod restore_validation_tests {
             .unwrap();
         assert!(migrations.0 > 0);
         pool.close().await;
+    }
+
+    // R10: a copy that fails in the staging phase must leave the live profile (db, sidecars)
+    // byte-identical and no temp files behind.
+    #[tokio::test]
+    async fn r10_failed_restore_copy_leaves_live_profile_untouched() {
+        let src = tempfile::tempdir().unwrap();
+        let src_pool = estatetrace_db::open_db(&src.path().join("estatetrace.db")).await.unwrap();
+        src_pool.close().await;
+        let db_bytes = fs::read(src.path().join("estatetrace.db")).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("blocked.zip");
+        zip_with(&archive, &[("estatetrace.db", &db_bytes), ("sub/x.txt", b"x")]);
+        let profile = live_profile();
+        // `sub` is a file in the live profile, so `sub/x.txt` cannot be placed.
+        fs::write(profile.path().join("sub"), b"in-the-way").unwrap();
+        let before = snapshot(profile.path());
+
+        assert!(restore_backup(&archive, profile.path()).is_err());
+
+        assert_eq!(snapshot(profile.path()), before);
     }
 }

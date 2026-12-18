@@ -429,3 +429,110 @@ async fn saving_the_active_revision_unactivated_keeps_it_active() {
     let (closed_at, _) = interval_state(&pool, "fi-r1").await;
     assert!(closed_at.is_none(), "open interval of the still-active revision must stay open");
 }
+
+// R8: the table is keyed by resource_id, so a subscription id that differs only by case must
+// still replace the old row instead of colliding with it.
+#[tokio::test]
+async fn r8_network_replace_matches_subscription_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("r8.db")).await.unwrap();
+    db::replace_network_exposure_findings_for(
+        &pool,
+        &["SUB-ABC".to_string()],
+        &[net_result("/subscriptions/SUB-ABC/res", "SUB-ABC")],
+    )
+    .await
+    .unwrap();
+
+    db::replace_network_exposure_findings_for(
+        &pool,
+        &["sub-abc".to_string()],
+        &[net_result("/subscriptions/SUB-ABC/res", "sub-abc")],
+    )
+    .await
+    .unwrap();
+
+    let rows = db::list_network_exposure_findings(&pool).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subscription_id, "sub-abc");
+}
+
+async fn block_interval_updates(pool: &sqlx::SqlitePool) {
+    sqlx::query(
+        "CREATE TRIGGER block_close BEFORE UPDATE ON finding_intervals
+         BEGIN SELECT RAISE(ABORT, 'injected close failure'); END",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+// R9: activation and the closing of findings are one transaction; if closing fails, the
+// previous revision stays active.
+#[tokio::test]
+async fn r9_activate_pack_revision_is_atomic_with_closing_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("r9a.db")).await.unwrap();
+    let content = pack_content();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), true, &content).await.unwrap();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "2", None, Some("op"), false, &content).await.unwrap();
+    open_interval(&pool, "fi-r1", "1").await;
+    block_interval_updates(&pool).await;
+
+    assert!(db::activate_pack_revision(&pool, "PACK-1", "2").await.is_err());
+
+    assert_eq!(active_revisions(&pool).await, vec!["1".to_string()]);
+    assert!(interval_state(&pool, "fi-r1").await.0.is_none());
+}
+
+#[tokio::test]
+async fn r9_activate_pack_revision_closes_findings_when_it_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("r9b.db")).await.unwrap();
+    let content = pack_content();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), true, &content).await.unwrap();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "2", None, Some("op"), false, &content).await.unwrap();
+    open_interval(&pool, "fi-r1", "1").await;
+
+    assert_eq!(db::activate_pack_revision(&pool, "PACK-1", "2").await.unwrap(), 1);
+
+    assert_eq!(active_revisions(&pool).await, vec!["2".to_string()]);
+    assert_eq!(interval_state(&pool, "fi-r1").await.1.as_deref(), Some("pack_revision"));
+    // Re-activating the active revision closes nothing.
+    assert_eq!(db::activate_pack_revision(&pool, "PACK-1", "2").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn r9_deactivate_is_atomic_with_closing_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("r9c.db")).await.unwrap();
+    let content = pack_content();
+    db::save_policy_pack(&pool, "PACK-1", "Pack", "1", None, Some("op"), true, &content).await.unwrap();
+    open_interval(&pool, "fi-r1", "1").await;
+    block_interval_updates(&pool).await;
+
+    assert!(db::deactivate_pack_revisions(&pool, "PACK-1").await.is_err());
+    assert_eq!(active_revisions(&pool).await, vec!["1".to_string()]);
+
+    sqlx::query("DROP TRIGGER block_close").execute(&pool).await.unwrap();
+    assert_eq!(db::deactivate_pack_revisions(&pool, "PACK-1").await.unwrap(), 1);
+    assert!(active_revisions(&pool).await.is_empty());
+    assert_eq!(interval_state(&pool, "fi-r1").await.1.as_deref(), Some("pack_deactivated"));
+}
+
+// R2: the page-cap flag of the latest refresh is stored and served with the cached queues.
+#[tokio::test]
+async fn r2_queue_truncated_flag_is_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = db::open_db(&dir.path().join("r2.db")).await.unwrap();
+    assert!(!db::queues_truncated(&pool).await.unwrap());
+    db::set_queue_meta(&pool, "executed", None, false, false, None).await.unwrap();
+
+    db::set_queues_truncated(&pool, true).await.unwrap();
+    assert!(db::queues_truncated(&pool).await.unwrap());
+    let meta = db::get_queue_meta(&pool).await.unwrap();
+    assert_eq!(meta[0]["truncated"], true);
+
+    db::set_queues_truncated(&pool, false).await.unwrap();
+    assert!(!db::queues_truncated(&pool).await.unwrap());
+}
