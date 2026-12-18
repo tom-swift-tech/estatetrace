@@ -913,6 +913,13 @@ struct NsgRule {
     sources: Vec<String>,
     dests: Vec<String>,
     ports: Vec<String>,
+    /// Source or destination is expressed through application security groups, which this
+    /// evaluator cannot resolve to addresses.
+    uses_asg: bool,
+    /// Source/destination prefix or destination port field is absent (never read as "any").
+    fields_missing: bool,
+    /// Source port range is anything other than an explicit "*".
+    source_port_restricted: bool,
 }
 
 impl NsgRule {
@@ -950,7 +957,23 @@ impl NsgRule {
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
             .unwrap_or_default();
+        let present = |single: &str, many: &str| p.get(single).is_some() || p.get(many).is_some();
+        let asg_used = |k: &str| {
+            p.get(k)
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+        };
+        let source_port_restricted = {
+            let ports = strings("sourcePortRange", "sourcePortRanges");
+            ports.is_empty() || ports.iter().any(|p| p.trim() != "*")
+        };
         Some(NsgRule {
+            uses_asg: asg_used("sourceApplicationSecurityGroups")
+                || asg_used("destinationApplicationSecurityGroups"),
+            fields_missing: !present("sourceAddressPrefix", "sourceAddressPrefixes")
+                || !present("destinationAddressPrefix", "destinationAddressPrefixes")
+                || !present("destinationPortRange", "destinationPortRanges"),
+            source_port_restricted,
             name: r.get("name").and_then(|v| v.as_str()).map(str::to_string),
             allow,
             priority: p.get("priority").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
@@ -978,6 +1001,11 @@ impl NsgRule {
         if dp >= ap {
             return false;
         }
+        // A Deny only shadows when it provably covers the Allow: ASG-based, partially
+        // specified or source-port-restricted Denys are never assumed to cover anything.
+        if self.uses_asg || self.fields_missing || self.source_port_restricted {
+            return false;
+        }
         let proto_ok = self.protocol == "*" || self.protocol.eq_ignore_ascii_case(&allow.protocol);
         proto_ok
             && prefixes_cover(&self.sources, &allow.sources)
@@ -987,15 +1015,18 @@ impl NsgRule {
 }
 
 fn is_any_prefix(s: &str) -> bool {
-    matches!(s.to_ascii_lowercase().as_str(), "*" | "any" | "0.0.0.0/0")
+    // "0.0.0.0/0" is IPv4-only and "Internet" is a tag, so neither is "any address":
+    // they are handled by CIDR containment / exact match instead.
+    matches!(s.to_ascii_lowercase().as_str(), "*" | "any")
 }
 
-/// Every `inner` prefix is inside some `outer` prefix. Empty means "*".
+/// Every `inner` prefix is inside some `outer` prefix. Only an explicit "*"/"Any" outer covers all.
 fn prefixes_cover(outer: &[String], inner: &[String]) -> bool {
-    if outer.is_empty() || outer.iter().any(|o| is_any_prefix(o)) {
+    // An empty Deny side is "unknown", not "any" (shadows() also rejects missing fields).
+    if outer.iter().any(|o| is_any_prefix(o)) {
         return true;
     }
-    if inner.is_empty() {
+    if outer.is_empty() || inner.is_empty() {
         return false;
     }
     inner.iter().all(|i| {
@@ -1031,13 +1062,9 @@ fn parse_port_range(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-/// Every `inner` port range is inside a single `outer` range. Empty means "*".
+/// Every `inner` port range is inside a single `outer` range. An empty Deny list covers nothing.
 fn ports_cover(outer: &[String], inner: &[String]) -> bool {
-    let outer: Vec<(u32, u32)> = if outer.is_empty() {
-        vec![(0, 65535)]
-    } else {
-        outer.iter().filter_map(|p| parse_port_range(p)).collect()
-    };
+    let outer: Vec<(u32, u32)> = outer.iter().filter_map(|p| parse_port_range(p)).collect();
     let inner: Vec<Option<(u32, u32)>> = if inner.is_empty() {
         vec![Some((0, 65535))]
     } else {
@@ -1462,6 +1489,7 @@ mod tests {
                 "protocol": proto,
                 "sourceAddressPrefix": src,
                 "destinationAddressPrefix": "*",
+                "sourcePortRange": "*",
                 "destinationPortRanges": ports,
             }
         })
@@ -1556,5 +1584,59 @@ mod tests {
         assert!(is_dev_or_payg_subscription(&mk("Visual Studio Enterprise", None)));
         assert!(is_dev_or_payg_subscription(&mk("My MSDN sub", None)));
         assert!(!is_dev_or_payg_subscription(&mk("Msdnfoo", None)));
+    }
+
+    fn deny_with(mutate: impl FnOnce(&mut Value)) -> Value {
+        let mut d = nsg_rule("deny-ssh", "Deny", 100, "Tcp", "*", &["22"]);
+        mutate(&mut d["properties"]);
+        d
+    }
+
+    fn assert_still_flagged(deny: Value, allow_src: &str) {
+        let res = eval_nsg(vec![
+            nsg_rule("allow-ssh", "Allow", 4000, "Tcp", allow_src, &["22"]),
+            deny,
+        ]);
+        assert!(
+            matches!(
+                res.verdict,
+                NetworkAclVerdict::UnrestrictedPublic | NetworkAclVerdict::PublicIpAllowed
+            ),
+            "Allow from {allow_src} must stay flagged, got {:?}",
+            res.verdict
+        );
+    }
+
+    #[test]
+    fn ac_m9a_unprovable_deny_never_shadows() {
+        // Deny expressed via application security groups only.
+        assert_still_flagged(
+            deny_with(|p| {
+                p.as_object_mut().map(|o| o.remove("sourceAddressPrefix"));
+                p["sourceApplicationSecurityGroups"] = json!([{ "id": "/asg/web" }]);
+            }),
+            "*",
+        );
+        // Deny with a missing source prefix.
+        assert_still_flagged(
+            deny_with(|p| {
+                p.as_object_mut().map(|o| o.remove("sourceAddressPrefix"));
+            }),
+            "*",
+        );
+        // Deny with a missing destination prefix.
+        assert_still_flagged(
+            deny_with(|p| {
+                p.as_object_mut().map(|o| o.remove("destinationAddressPrefix"));
+            }),
+            "*",
+        );
+        // Deny restricted to one source port.
+        assert_still_flagged(deny_with(|p| p["sourcePortRange"] = json!("1024")), "*");
+        // 0.0.0.0/0 is IPv4 only: it must not cover "*" or an IPv6 source.
+        assert_still_flagged(deny_with(|p| p["sourceAddressPrefix"] = json!("0.0.0.0/0")), "*");
+        assert_still_flagged(deny_with(|p| p["sourceAddressPrefix"] = json!("0.0.0.0/0")), "2001:db8::/32");
+        // A Deny of the Internet tag does not cover an Allow from "*".
+        assert_still_flagged(deny_with(|p| p["sourceAddressPrefix"] = json!("Internet")), "*");
     }
 }
