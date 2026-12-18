@@ -136,17 +136,18 @@ impl ExclusionFilter {
         if let Some(ref k) = self.tag_key {
             has_criterion = true;
             let ok = match &self.tag_value {
+                // Azure tag names are case-insensitive, so match the key the same way.
                 Some(v) => sub
                     .tags
                     .as_object()
-                    .and_then(|o| o.get(k))
-                    .and_then(|x| x.as_str())
+                    .and_then(|o| o.iter().find(|(tk, _)| tk.eq_ignore_ascii_case(k)))
+                    .and_then(|(_, x)| x.as_str())
                     .map(|sv| sv.eq_ignore_ascii_case(v))
                     .unwrap_or(false),
                 None => sub
                     .tags
                     .as_object()
-                    .map(|o| o.contains_key(k))
+                    .map(|o| o.keys().any(|tk| tk.eq_ignore_ascii_case(k)))
                     .unwrap_or(false),
             };
             if !ok {
@@ -208,7 +209,23 @@ pub struct EffectiveScopeRow {
     pub matching_rule_id: Option<String>,
 }
 
+/// Provider access state for a subscription (AGENT.md scope order step 1, design doc
+/// "Scope resolution" step 1: start from the operator's current provider access).
+///
+/// A provider access issue NEVER changes the tracking decision: the subscription stays
+/// tracked and its intervals stay open, so an access blip cannot invent deletes.
+/// Callers (the scan) use this to skip collection for the subscription and record a
+/// labelled coverage gap instead. Blank issue strings count as no issue.
+pub fn subscription_access_gap(sub: &SubscriptionInfo) -> Option<&str> {
+    sub.access_issue
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 /// Resolve effective decision for a subscription.
+/// Provider access is checked first by callers via [`subscription_access_gap`]; it never
+/// untracks, so it does not appear in this decision chain.
 /// Order: explicit subscription decision → matching saved exclusion → tenant default.
 pub fn resolve_subscription_decision(
     sub: &SubscriptionInfo,
