@@ -29,7 +29,8 @@ impl Collector {
             client: Client::builder()
                 .timeout(Duration::from_secs(120))
                 .build()
-                .expect("http client"),
+                // Builder only fails on TLS backend init; fall back to the default client.
+                .unwrap_or_default(),
         }
     }
 
@@ -313,6 +314,8 @@ impl Default for Collector {
 }
 
 fn resource_group_tags_query(subscription_id: &str) -> String {
+    // KQL string literal: double any single quote (same as the other queries here).
+    let subscription_id = subscription_id.replace('\'', "''");
     format!(
         "ResourceContainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' and subscriptionId =~ '{subscription_id}' | order by id asc | project id, name, subscriptionId, tags"
     )
@@ -527,6 +530,12 @@ pub async fn run_full_scan_for_subscription(
 #[cfg(test)]
 mod resource_group_tag_tests {
     use super::*;
+
+    #[test]
+    fn l7b_rg_tags_query_escapes_single_quote_in_subscription_id() {
+        let q = resource_group_tags_query("sub'; drop");
+        assert!(q.contains("subscriptionId =~ 'sub''; drop'"), "{q}");
+    }
 
     #[test]
     fn parses_resourcecontainers_fixture_page() {

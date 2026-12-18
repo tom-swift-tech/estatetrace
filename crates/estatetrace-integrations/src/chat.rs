@@ -46,7 +46,8 @@ impl ChatClient {
             client: Client::builder()
                 .timeout(std::time::Duration::from_secs(60))
                 .build()
-                .expect("http client"),
+                // Builder only fails on TLS backend init; fall back to the default client.
+                .unwrap_or_default(),
             config,
             key,
         }

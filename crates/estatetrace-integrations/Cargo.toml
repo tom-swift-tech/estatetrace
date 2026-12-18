@@ -10,6 +10,8 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = "0.10"
 estatetrace-core = { workspace = true }
+# Direct dep (already in Cargo.lock via chrono "clock") to read the OS IANA zone name; chrono-tz cannot.
+iana-time-zone = { workspace = true }
 keyring = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

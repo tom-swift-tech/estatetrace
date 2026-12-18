@@ -767,6 +767,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "estatetrace-core",
+ "iana-time-zone",
  "keyring",
  "reqwest",
  "serde",
