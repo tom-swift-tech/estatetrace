@@ -2357,6 +2357,14 @@ async fn snow_disconnect(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// M12: 400 JSON for a malformed ServiceNow sys_id (from the integrations `InvalidSysId`).
+fn invalid_sys_id_response() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "invalid ServiceNow sys_id" })),
+    )
+}
+
 async fn snow_client(state: &AppState) -> Result<ServiceNowClient, StatusCode> {
     let cfg_val = state
         .settings
@@ -2465,8 +2473,8 @@ async fn snow_lookup(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<SnowLookupReq>,
-) -> Result<Json<Value>, StatusCode> {
-    require_mutation(&state, &headers)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_mutation(&state, &headers).map_err(status_json)?;
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .unwrap_or_default();
@@ -2480,6 +2488,12 @@ async fn snow_lookup(
                 "status": "out_of_scope",
                 "tickets": [],
             })));
+        }
+    }
+    // M12: a malformed CI sys_id is refused before any ServiceNow client is built or called.
+    if let Some(ci) = req.ci_sys_id.as_deref() {
+        if estatetrace_integrations::validate_sys_id(ci).is_err() {
+            return Err(invalid_sys_id_response());
         }
     }
     let client = match snow_client(&state).await {
@@ -2552,7 +2566,6 @@ async fn snow_changes_before(
             Json(json!({ "error": "lookback_hours must be between 1 and 720" })),
         ));
     }
-    let client = snow_client(&state).await.map_err(status_json)?;
     // Load incident from cache
     let incidents = db::get_queue_cache(&state.pool, "high_priority_incidents")
         .await
@@ -2567,10 +2580,23 @@ async fn snow_changes_before(
         .map_err(status_json)?;
     let ticket: estatetrace_integrations::SnTicket = serde_json::from_value(incident)
         .map_err(|_| status_json(StatusCode::BAD_REQUEST))?;
+    // M12: validate the CI sys_id before the client is built, so no outbound call is made.
+    if let Some(ci) = ticket.configuration_item_sys_id.as_deref().filter(|s| !s.is_empty()) {
+        if estatetrace_integrations::validate_sys_id(ci).is_err() {
+            return Err(invalid_sys_id_response());
+        }
+    }
+    let client = snow_client(&state).await.map_err(status_json)?;
     let result = client
         .changes_before_incident(&ticket, lookback, Utc::now())
         .await
-        .map_err(|_| status_json(StatusCode::BAD_GATEWAY))?;
+        .map_err(|e| {
+            if e.downcast_ref::<estatetrace_integrations::InvalidSysId>().is_some() {
+                invalid_sys_id_response()
+            } else {
+                status_json(StatusCode::BAD_GATEWAY)
+            }
+        })?;
     db::save_incident_lookup(
         &state.pool,
         &ticket.sys_id,
@@ -5428,5 +5454,66 @@ mod a1_http_tests {
         assert_eq!(s, StatusCode::FORBIDDEN);
         let (s, _, _) = send(&app, "GET", "/api/health", Some("localhost:8787"), None, None).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// M12 (review): a malformed CI sys_id is a 400 JSON error before any ServiceNow call. No
+    /// credentials are stored in tests, so a client build would fail with a different message.
+    #[tokio::test]
+    async fn m12_lookup_rejects_invalid_ci_sys_id_with_400_json() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let app = router(state);
+        let body = json!({
+            "resource_id": "/subscriptions/sub-a/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1",
+            "ci_sys_id": "x&sysparm_limit=1"
+        });
+        let (s, _, v) = send(
+            &app,
+            "POST",
+            "/api/connectors/servicenow/lookup",
+            None,
+            Some(token.as_str()),
+            Some(body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("sys_id"), "{v}");
+    }
+
+    /// M12 (review): the CI of a cached incident is validated before any client or HTTP call.
+    #[tokio::test]
+    async fn m12_changes_before_rejects_invalid_ci_sys_id_with_400_json() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let incident = json!({
+            "sys_id": "0123456789abcdef0123456789abcdef",
+            "number": "INC0000012",
+            "short_description": "test incident",
+            "state": "2",
+            "link": "https://sn.example.invalid/incident.do",
+            "configuration_item_sys_id": "x&sysparm_limit=1",
+            "opened_at": "2026-12-17T10:00:00Z"
+        });
+        db::replace_queue_cache(
+            &state.pool,
+            "high_priority_incidents",
+            "https://sn.example.invalid",
+            &Utc::now().to_rfc3339(),
+            &[("0123456789abcdef0123456789abcdef".to_string(), incident)],
+        )
+        .await
+        .unwrap();
+        let app = router(state);
+        let (s, _, v) = send(
+            &app,
+            "GET",
+            "/api/connectors/servicenow/incidents/INC0000012/changes-before?lookback_hours=48",
+            None,
+            Some(token.as_str()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("sys_id"), "{v}");
     }
 }
