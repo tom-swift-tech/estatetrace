@@ -581,6 +581,9 @@ async fn list_findings_api(
             .collect(),
         None => {
             q.subscriptions = Some(tracked);
+            // L3: the DB applies LIMIT before the scope/triage joins downstream, so a client
+            // limit can hide in-scope rows. The UI paginates client-side.
+            q.limit = None;
             db::list_open_findings(&state.pool, &q)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -4298,6 +4301,16 @@ mod findings_api_tests {
             ]
         );
         assert!(row.get("evaluation").is_none(), "legacy key removed");
+    }
+
+    #[tokio::test]
+    async fn l3_findings_endpoint_ignores_client_limit() {
+        // LIMIT applied before the scope filter silently hides tracked rows; the server
+        // never honours a client-supplied limit here.
+        let (app, token, _) = seeded().await;
+        let (s, out) = call(&app, &token, "GET", "/api/findings?limit=1", None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(out["findings"].as_array().unwrap().len(), 2, "{out}");
     }
 
     #[tokio::test]
