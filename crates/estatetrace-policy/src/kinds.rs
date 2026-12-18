@@ -72,10 +72,13 @@ impl ResourceKinds {
 pub fn builtin_resource_kinds() -> &'static ResourceKinds {
     static KINDS: OnceLock<ResourceKinds> = OnceLock::new();
     KINDS.get_or_init(|| {
+        // The document is compiled in and `builtin_kinds_parse_and_resolve_aliases` proves it
+        // parses, so the empty fallback is unreachable in a tested build. Kind lookups then
+        // resolve to nothing (lint reports the unknown kind) instead of aborting the process.
         ResourceKinds::from_yaml(include_str!(
             "../../../kits/policy-authoring/resource_kinds.yaml"
         ))
-        .expect("built-in resource_kinds.yaml must parse")
+        .unwrap_or_default()
     })
 }
 
