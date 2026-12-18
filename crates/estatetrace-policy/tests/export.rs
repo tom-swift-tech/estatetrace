@@ -351,7 +351,7 @@ controls:
     let mut names: Vec<Vec<String>> = Vec::new();
     for id in [&long_a, &long_b] {
         let mut all = Vec::new();
-        let mut packs = vec![
+        let mut packs = [
             pack("{ field: tags.Env, operator: exists }", "{ effect: audit }"),
             pack("{ field: tags.Env, operator: exists }", "{ effect: modify, inherit_from: subscription }"),
             pack("{ field: tags.Env, operator: exists }", "{ effect: modify, inherit_from: resource_group }"),
