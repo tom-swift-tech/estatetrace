@@ -3,7 +3,8 @@ use chrono::{DateTime, Utc};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::LazyLock;
 
 /// Operator-configured known network (internal corporate egress, VPN, datacenter, approved partner).
 /// Persisted in SQLite so approved CIDRs are configured once and never re-litigated per resource.
@@ -53,32 +54,38 @@ pub fn is_database_resource_type(rtype: &str) -> bool {
 /// Returns true for Visual Studio, MSDN, Developer/DevTest, and Pay-As-You-Go subscriptions
 /// that are excluded by default from tenant-wide network exposure scans unless explicitly enabled.
 pub fn is_dev_or_payg_subscription(sub: &SubscriptionInfo) -> bool {
-    let name = sub.name.to_ascii_lowercase();
+    // The quota id is the authoritative signal and is checked first.
     let quota = sub
         .quota_id
         .as_deref()
         .unwrap_or("")
         .to_ascii_lowercase();
+    let quota_patterns = ["msdn", "visualstudio", "devtest", "payasyougo"];
+    if quota_patterns.iter().any(|p| quota.contains(p)) {
+        return true;
+    }
 
-    let name_patterns = [
-        "visual studio",
-        "msdn",
-        "developer",
-        "dev/test",
-        "devtest",
-        "pay-as-you-go",
-        "pay as you go",
-        "payg",
-    ];
-    let quota_patterns = [
-        "msdn",
-        "visualstudio",
-        "devtest",
-        "payasyougo",
-    ];
+    // Names are free text ("Developer Platform" is a real production name), so the name
+    // fallback is limited to the whole words "Visual Studio" and "MSDN".
+    let name = sub.name.to_ascii_lowercase();
+    ["visual studio", "msdn"]
+        .iter()
+        .any(|w| contains_whole_phrase(&name, w))
+}
 
-    name_patterns.iter().any(|p| name.contains(p))
-        || quota_patterns.iter().any(|p| quota.contains(p))
+/// True when `phrase` occurs in `haystack` bounded by non-alphanumeric characters (or the ends).
+fn contains_whole_phrase(haystack: &str, phrase: &str) -> bool {
+    haystack.match_indices(phrase).any(|(start, m)| {
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[start + m.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        before_ok && after_ok
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -860,44 +867,186 @@ fn extract_acl_rules(
         }
     }
 
-    // 5. Network Security Group inbound Allow rules
+    // 5. Network Security Group inbound Allow rules, minus Allows shadowed by a Deny.
     if rtype_lower == "microsoft.network/networksecuritygroups" {
         if let Some(sec_rules) = props.get("securityRules").and_then(|v| v.as_array()) {
             has_surface = true;
             if default_action.is_none() {
                 default_action = Some("Deny".into());
             }
-            for r in sec_rules {
-                let p = r.get("properties").unwrap_or(r);
-                let dir = p.get("direction").and_then(|v| v.as_str()).unwrap_or("");
-                let access = p.get("access").and_then(|v| v.as_str()).unwrap_or("");
-                if !dir.eq_ignore_ascii_case("inbound") || !access.eq_ignore_ascii_case("allow") {
+            let nsg_rules: Vec<NsgRule> = sec_rules.iter().filter_map(NsgRule::parse).collect();
+            for allow in nsg_rules.iter().filter(|r| r.allow) {
+                if nsg_rules.iter().any(|deny| deny.shadows(allow)) {
                     continue;
                 }
-                let name = r.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
-                if let Some(prefix) = p.get("sourceAddressPrefix").and_then(|v| v.as_str()) {
-                    if !prefix.is_empty() {
-                        rules.push(RawAclRule {
-                            raw: prefix.to_string(),
-                            source_field: "securityRules.sourceAddressPrefix".into(),
-                            rule_name: name.clone(),
-                        });
-                    }
+                if let Some(prefix) = allow.single_source.as_deref() {
+                    rules.push(RawAclRule {
+                        raw: prefix.to_string(),
+                        source_field: "securityRules.sourceAddressPrefix".into(),
+                        rule_name: allow.name.clone(),
+                    });
                 }
-                if let Some(prefixes) = p.get("sourceAddressPrefixes").and_then(|v| v.as_array()) {
-                    for pref in prefixes.iter().filter_map(|v| v.as_str()) {
-                        rules.push(RawAclRule {
-                            raw: pref.to_string(),
-                            source_field: "securityRules.sourceAddressPrefixes".into(),
-                            rule_name: name.clone(),
-                        });
-                    }
+                for pref in &allow.multi_sources {
+                    rules.push(RawAclRule {
+                        raw: pref.clone(),
+                        source_field: "securityRules.sourceAddressPrefixes".into(),
+                        rule_name: allow.name.clone(),
+                    });
                 }
             }
         }
     }
 
     (default_action, bypass, rules, has_surface)
+}
+
+/// One inbound NSG rule, reduced to the fields needed for priority shadowing.
+struct NsgRule {
+    name: Option<String>,
+    allow: bool,
+    /// Lower number = evaluated first. Missing priority never shadows and is never shadowed.
+    priority: Option<u32>,
+    protocol: String,
+    single_source: Option<String>,
+    multi_sources: Vec<String>,
+    /// Every source prefix of the rule (single + list); empty means "*".
+    sources: Vec<String>,
+    dests: Vec<String>,
+    ports: Vec<String>,
+}
+
+impl NsgRule {
+    /// Returns None for outbound rules and rules with an unknown access value.
+    fn parse(r: &Value) -> Option<NsgRule> {
+        let p = r.get("properties").unwrap_or(r);
+        let dir = p.get("direction").and_then(|v| v.as_str()).unwrap_or("");
+        let access = p.get("access").and_then(|v| v.as_str()).unwrap_or("");
+        if !dir.eq_ignore_ascii_case("inbound") {
+            return None;
+        }
+        let allow = access.eq_ignore_ascii_case("allow");
+        if !allow && !access.eq_ignore_ascii_case("deny") {
+            return None;
+        }
+        let strings = |single: &str, many: &str| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            if let Some(v) = p.get(single).and_then(|v| v.as_str()) {
+                if !v.is_empty() {
+                    out.push(v.to_string());
+                }
+            }
+            if let Some(a) = p.get(many).and_then(|v| v.as_array()) {
+                out.extend(a.iter().filter_map(|v| v.as_str()).map(str::to_string));
+            }
+            out
+        };
+        let single_source = p
+            .get("sourceAddressPrefix")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let multi_sources: Vec<String> = p
+            .get("sourceAddressPrefixes")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).map(str::to_string).collect())
+            .unwrap_or_default();
+        Some(NsgRule {
+            name: r.get("name").and_then(|v| v.as_str()).map(str::to_string),
+            allow,
+            priority: p.get("priority").and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()),
+            protocol: p.get("protocol").and_then(|v| v.as_str()).unwrap_or("*").to_string(),
+            sources: strings("sourceAddressPrefix", "sourceAddressPrefixes"),
+            dests: strings("destinationAddressPrefix", "destinationAddressPrefixes"),
+            ports: strings("destinationPortRange", "destinationPortRanges"),
+            single_source,
+            multi_sources,
+        })
+    }
+
+    /// True when `self` (a Deny) is evaluated before `allow` (lower priority number) AND fully
+    /// covers the Allow's protocol, every source prefix, every destination prefix and every
+    /// destination port range. Partial overlap returns false, so the Allow stays flagged
+    /// (conservative: a false "shadowed" would hide real exposure). Each Allow entry must be
+    /// inside a single Deny entry; unions of Deny entries are not combined.
+    fn shadows(&self, allow: &NsgRule) -> bool {
+        if self.allow {
+            return false;
+        }
+        let (Some(dp), Some(ap)) = (self.priority, allow.priority) else {
+            return false;
+        };
+        if dp >= ap {
+            return false;
+        }
+        let proto_ok = self.protocol == "*" || self.protocol.eq_ignore_ascii_case(&allow.protocol);
+        proto_ok
+            && prefixes_cover(&self.sources, &allow.sources)
+            && prefixes_cover(&self.dests, &allow.dests)
+            && ports_cover(&self.ports, &allow.ports)
+    }
+}
+
+fn is_any_prefix(s: &str) -> bool {
+    matches!(s.to_ascii_lowercase().as_str(), "*" | "any" | "0.0.0.0/0")
+}
+
+/// Every `inner` prefix is inside some `outer` prefix. Empty means "*".
+fn prefixes_cover(outer: &[String], inner: &[String]) -> bool {
+    if outer.is_empty() || outer.iter().any(|o| is_any_prefix(o)) {
+        return true;
+    }
+    if inner.is_empty() {
+        return false;
+    }
+    inner.iter().all(|i| {
+        outer.iter().any(|o| {
+            if o.eq_ignore_ascii_case(i) {
+                return true;
+            }
+            match (parse_ip_or_range(o), parse_ip_or_range(i)) {
+                (Some(on), Some(inn)) => inn.iter().all(|n| {
+                    on.iter().any(|o| match (o, n) {
+                        (IpNet::V4(a), IpNet::V4(b)) => a.contains(b),
+                        (IpNet::V6(a), IpNet::V6(b)) => a.contains(b),
+                        _ => false,
+                    })
+                }),
+                _ => false,
+            }
+        })
+    })
+}
+
+fn parse_port_range(s: &str) -> Option<(u32, u32)> {
+    let s = s.trim();
+    if s == "*" {
+        return Some((0, 65535));
+    }
+    match s.split_once('-') {
+        Some((a, b)) => Some((a.trim().parse().ok()?, b.trim().parse().ok()?)),
+        None => {
+            let p = s.parse().ok()?;
+            Some((p, p))
+        }
+    }
+}
+
+/// Every `inner` port range is inside a single `outer` range. Empty means "*".
+fn ports_cover(outer: &[String], inner: &[String]) -> bool {
+    let outer: Vec<(u32, u32)> = if outer.is_empty() {
+        vec![(0, 65535)]
+    } else {
+        outer.iter().filter_map(|p| parse_port_range(p)).collect()
+    };
+    let inner: Vec<Option<(u32, u32)>> = if inner.is_empty() {
+        vec![Some((0, 65535))]
+    } else {
+        inner.iter().map(|p| parse_port_range(p)).collect()
+    };
+    inner.iter().all(|i| match i {
+        Some((lo, hi)) => outer.iter().any(|(olo, ohi)| olo <= lo && hi <= ohi),
+        None => false,
+    })
 }
 
 fn compile_known_networks(known: &[KnownNetwork]) -> Vec<(IpNet, String)> {
@@ -943,18 +1092,44 @@ fn is_internal_azure_tag(s: &str) -> bool {
     )
 }
 
+/// First-party Azure service tags whose address space is Microsoft-operated. Matched
+/// case-insensitively against the tag base name, with an optional `.region` suffix
+/// (e.g. `Storage.WestEurope`). The list is explicit on purpose: `AzureCloud` (all Azure
+/// public IPs, including other customers' tenants), `Internet` and `*` must never be
+/// treated as Microsoft-only, so a prefix match such as `starts_with("azure")` is not used.
+const FIRST_PARTY_SERVICE_TAGS: &[&str] = &[
+    "storage",
+    "sql",
+    "azurekeyvault",
+    "eventhub",
+    "servicebus",
+    "appservice",
+    "azuremonitor",
+    "azureactivedirectory",
+    "azurecosmosdb",
+    "azurecontainerregistry",
+    "azureresourcemanager",
+    "azureeventgrid",
+    "azurebackup",
+    "azuresiterecovery",
+    "azureportal",
+    "powerbi",
+    "dynamics365businesscentral",
+    "microsoftcontainerregistry",
+];
+
 fn is_microsoft_service_tag_name(s: &str) -> bool {
-    let l = s.to_ascii_lowercase();
-    l.starts_with("azure")
-        || l.starts_with("storage")
-        || l.starts_with("sql")
-        || l.starts_with("keyvault")
-        || l.starts_with("eventhub")
-        || l.starts_with("servicebus")
-        || l.starts_with("appservice")
-        || l.starts_with("powerbi")
-        || l.starts_with("dynamics365")
-        || l.starts_with("microsoft")
+    let l = s.trim().to_ascii_lowercase();
+    let (base, region) = match l.split_once('.') {
+        Some((b, r)) => (b, Some(r)),
+        None => (l.as_str(), None),
+    };
+    if let Some(r) = region {
+        if r.is_empty() || !r.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    FIRST_PARTY_SERVICE_TAGS.contains(&base)
 }
 
 /// Parse a single IP, a CIDR block, or a `start-end` IPv4 range into covering `IpNet`s.
@@ -999,27 +1174,33 @@ fn ipv4_range_to_nets(start: Ipv4Addr, end: Ipv4Addr) -> Vec<IpNet> {
     out
 }
 
+// Parsed once from literals; `filter_map` keeps this free of unwrap/expect (the literals are
+// valid, and a hypothetical typo would drop that range rather than panic).
+static PRIVATE_V4: LazyLock<Vec<Ipv4Net>> = LazyLock::new(|| {
+    [
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10", // RFC 6598 CGNAT
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+    ]
+    .iter()
+    .filter_map(|s| s.parse().ok())
+    .collect()
+});
+
+static PRIVATE_V6: LazyLock<Vec<Ipv6Net>> = LazyLock::new(|| {
+    ["fc00::/7", "fe80::/10", "::1/128"]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+});
+
 fn is_private_net(net: &IpNet) -> bool {
     match net {
-        IpNet::V4(n) => {
-            let private_ranges = [
-                Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), 8).unwrap(),
-                Ipv4Net::new(Ipv4Addr::new(172, 16, 0, 0), 12).unwrap(),
-                Ipv4Net::new(Ipv4Addr::new(192, 168, 0, 0), 16).unwrap(),
-                Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 0), 10).unwrap(), // RFC 6598 CGNAT
-                Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), 8).unwrap(),
-                Ipv4Net::new(Ipv4Addr::new(169, 254, 0, 0), 16).unwrap(),
-            ];
-            private_ranges.iter().any(|r| r.contains(n))
-        }
-        IpNet::V6(n) => {
-            let private_ranges = [
-                Ipv6Net::new(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7).unwrap(),
-                Ipv6Net::new(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10).unwrap(),
-                Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap(),
-            ];
-            private_ranges.iter().any(|r| r.contains(n))
-        }
+        IpNet::V4(n) => PRIVATE_V4.iter().any(|r| r.contains(n)),
+        IpNet::V6(n) => PRIVATE_V6.iter().any(|r| r.contains(n)),
     }
 }
 
@@ -1221,7 +1402,7 @@ mod tests {
             metadata_read: true,
         };
         assert!(is_dev_or_payg_subscription(&mk("Visual Studio Enterprise", None)));
-        assert!(is_dev_or_payg_subscription(&mk("Corp Developer Sandbox", None)));
+        assert!(!is_dev_or_payg_subscription(&mk("Corp Developer Sandbox", None))); // approved M9b change
         assert!(is_dev_or_payg_subscription(&mk("Team Sub", Some("PayAsYouGo_2014-09-01"))));
         assert!(is_dev_or_payg_subscription(&mk("Dev/Test Workload", Some("EnterpriseDevTest_2014-09-01"))));
         assert!(!is_dev_or_payg_subscription(&mk("Prod Core Platform", Some("EnterpriseAgreement_2014-09-01"))));
@@ -1269,5 +1450,111 @@ mod tests {
         );
         assert_eq!(res.verdict, NetworkAclVerdict::InternalOnly);
         assert_eq!(res.outcome, EvalOutcome::Pass);
+    }
+
+    fn nsg_rule(name: &str, access: &str, priority: u32, proto: &str, src: &str, ports: &[&str]) -> Value {
+        json!({
+            "name": name,
+            "properties": {
+                "direction": "Inbound",
+                "access": access,
+                "priority": priority,
+                "protocol": proto,
+                "sourceAddressPrefix": src,
+                "destinationAddressPrefix": "*",
+                "destinationPortRanges": ports,
+            }
+        })
+    }
+
+    fn eval_nsg(rules: Vec<Value>) -> NetworkExposureResult {
+        let obs = sample_obs(
+            "Microsoft.Network/networkSecurityGroups",
+            json!({ "securityRules": rules }),
+        );
+        evaluate_resource_network_acl(&obs, &known_corp(), &ms_index(), &NetworkEvalConfig::default())
+    }
+
+    #[test]
+    fn ac_m9a_full_cover_deny_suppresses_broad_allow() {
+        let res = eval_nsg(vec![
+            nsg_rule("allow-ssh", "Allow", 4000, "Tcp", "*", &["22"]),
+            nsg_rule("deny-ssh", "Deny", 100, "Tcp", "*", &["22"]),
+        ]);
+        assert_ne!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+    }
+
+    #[test]
+    fn ac_m9a_partial_cover_deny_keeps_allow_flagged() {
+        // Deny covers only port 22 while the Allow also opens 3389.
+        let res = eval_nsg(vec![
+            nsg_rule("allow-admin", "Allow", 4000, "Tcp", "*", &["22", "3389"]),
+            nsg_rule("deny-ssh", "Deny", 100, "Tcp", "*", &["22"]),
+        ]);
+        assert_eq!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+        // Deny covers only a narrower source.
+        let res = eval_nsg(vec![
+            nsg_rule("allow-ssh", "Allow", 4000, "Tcp", "*", &["22"]),
+            nsg_rule("deny-ssh", "Deny", 100, "Tcp", "10.0.0.0/8", &["22"]),
+        ]);
+        assert_eq!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+        // Deny is narrower in protocol (Tcp vs Any).
+        let res = eval_nsg(vec![
+            nsg_rule("allow-ssh", "Allow", 4000, "*", "*", &["22"]),
+            nsg_rule("deny-ssh", "Deny", 100, "Tcp", "*", &["22"]),
+        ]);
+        assert_eq!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+        // Deny has a higher priority number (evaluated later), so it does not shadow the Allow.
+        let res = eval_nsg(vec![
+            nsg_rule("allow-ssh", "Allow", 100, "Tcp", "*", &["22"]),
+            nsg_rule("deny-ssh", "Deny", 4000, "Tcp", "*", &["22"]),
+        ]);
+        assert_eq!(res.verdict, NetworkAclVerdict::UnrestrictedPublic);
+    }
+
+    fn rule_for(name: &str) -> NetworkExposureResult {
+        let obs = sample_obs(
+            "Microsoft.Storage/storageAccounts",
+            json!({
+                "publicNetworkAccess": "Enabled",
+                "networkAcls": {
+                    "defaultAction": "Deny",
+                    "ipRules": [ { "value": name, "action": "Allow" } ]
+                }
+            }),
+        );
+        evaluate_resource_network_acl(&obs, &known_corp(), &ms_index(), &NetworkEvalConfig::default())
+    }
+
+    #[test]
+    fn ac_m8_azurecloud_is_not_microsoft_only() {
+        for tag in ["AzureCloud", "AzureCloud.westeurope", "Internet", "*"] {
+            let res = rule_for(tag);
+            assert_eq!(res.outcome, EvalOutcome::Fail, "{tag} must fail");
+        }
+        let res = rule_for("Storage.WestEurope");
+        assert_eq!(res.outcome, EvalOutcome::Pass);
+        assert_eq!(res.verdict, NetworkAclVerdict::MicrosoftOnly);
+    }
+
+    #[test]
+    fn ac_m9b_developer_platform_is_not_dev() {
+        let mk = |name: &str, quota: Option<&str>| SubscriptionInfo {
+            id: SubscriptionId::new("s"),
+            tenant_id: TenantId::new("t"),
+            name: name.into(),
+            state: "Enabled".into(),
+            quota_id: quota.map(|q| q.to_string()),
+            tags: json!({}),
+            access_issue: None,
+            last_refresh: None,
+            metadata_read: true,
+        };
+        assert!(!is_dev_or_payg_subscription(&mk("Developer Platform", Some("EnterpriseAgreement_2014-09-01"))));
+        assert!(!is_dev_or_payg_subscription(&mk("Corp Developer Sandbox", None)));
+        assert!(is_dev_or_payg_subscription(&mk("Anything", Some("MSDN_2014-09-01"))));
+        assert!(is_dev_or_payg_subscription(&mk("Visual Studio Enterprise", None)));
+        assert!(is_dev_or_payg_subscription(&mk("My MSDN sub", None)));
+        assert!(!is_dev_or_payg_subscription(&mk("Msdnfoo", None)));
     }
 }
