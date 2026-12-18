@@ -2096,11 +2096,67 @@ async fn update_settings(
         validate_ownership_config(o)
             .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
     }
-    *state.settings.write().await = settings;
+    // Hold the write lock across validate + store so the omitted-block merge reads the
+    // value it replaces.
+    let mut guard = state.settings.write().await;
+    let merged = validate_settings_update(settings, &guard)
+        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+    *guard = merged;
+    drop(guard);
     save_settings(&state)
         .await
         .map_err(|_| status_json(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// Allowed scan cadence in minutes (M15). Matches the scheduler floor of 5 minutes.
+const SCAN_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 5..=1440;
+
+/// Validates a `POST /api/settings` body against the current settings (M15) and returns
+/// the document to store. An omitted `servicenow` / `chat` block (deserialised as `None`,
+/// indistinguishable from `null`) keeps the current value: clearing a connector goes
+/// through its disconnect endpoint, never through a settings round-trip that lost a key.
+/// Connector URLs must be https so credentials never travel in clear text.
+fn validate_settings_update(
+    mut incoming: SettingsDoc,
+    current: &SettingsDoc,
+) -> Result<SettingsDoc, String> {
+    if !SCAN_INTERVAL_RANGE.contains(&incoming.scan_interval_minutes) {
+        return Err(format!(
+            "scan_interval_minutes must be between {} and {}",
+            SCAN_INTERVAL_RANGE.start(),
+            SCAN_INTERVAL_RANGE.end()
+        ));
+    }
+    match &incoming.servicenow {
+        Some(v) => require_https_field(v, "instance_url", "servicenow")?,
+        None => incoming.servicenow = current.servicenow.clone(),
+    }
+    match &incoming.chat {
+        Some(v) => require_https_field(v, "gateway_url", "chat")?,
+        None => incoming.chat = current.chat.clone(),
+    }
+    Ok(incoming)
+}
+
+/// `block.key`, when present and non-empty, must be an https URL with a host.
+fn require_https_field(block: &Value, key: &str, name: &str) -> Result<(), String> {
+    let Some(obj) = block.as_object() else {
+        return Err(format!("{name} settings must be an object"));
+    };
+    let Some(raw) = obj.get(key) else {
+        return Ok(());
+    };
+    let Some(url_str) = raw.as_str() else {
+        return Err(format!("{name}.{key} must be a string"));
+    };
+    if url_str.is_empty() {
+        return Ok(());
+    }
+    match url::Url::parse(url_str) {
+        Ok(u) if u.scheme() == "https" && u.host().is_some() => Ok(()),
+        _ => Err(format!("{name}.{key} must be an https:// URL")),
+    }
 }
 
 async fn get_theme(
@@ -5028,6 +5084,71 @@ mod a1_http_tests {
         }
         let (s, _, _) = send(&app, "GET", "/", Some("localhost:8787"), None, None).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    async fn post_settings(app: &axum::Router, token: &str, body: Value) -> (StatusCode, Value) {
+        let (s, _, v) = send(app, "POST", "/api/settings", None, Some(token), Some(body)).await;
+        (s, v)
+    }
+
+    async fn get_settings(app: &axum::Router, token: &str) -> Value {
+        let (_, _, v) = send(app, "GET", "/api/settings", None, Some(token), None).await;
+        v["settings"].clone()
+    }
+
+    #[tokio::test]
+    async fn m15_settings_interval_must_be_5_to_1440() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let app = router(state);
+        for bad in [0u64, 1, 4, 1441, 100000, u64::MAX] {
+            let mut body = get_settings(&app, &token).await;
+            body["scan_interval_minutes"] = json!(bad);
+            let (s, out) = post_settings(&app, &token, body).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "interval {bad}");
+            assert!(out["error"].is_string(), "interval {bad}: {out}");
+        }
+        for good in [5u64, 60, 1440] {
+            let mut body = get_settings(&app, &token).await;
+            body["scan_interval_minutes"] = json!(good);
+            let (s, out) = post_settings(&app, &token, body).await;
+            assert_eq!(s, StatusCode::OK, "interval {good}: {out}");
+        }
+        assert_eq!(get_settings(&app, &token).await["scan_interval_minutes"], 1440);
+    }
+
+    #[tokio::test]
+    async fn m15_settings_reject_non_https_urls_and_keep_omitted_blocks() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let app = router(state);
+        let mut body = get_settings(&app, &token).await;
+        body["servicenow"] = json!({ "instance_url": "http://example.service-now.com" });
+        let (s, _) = post_settings(&app, &token, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "http servicenow url");
+        let mut body = get_settings(&app, &token).await;
+        body["chat"] = json!({ "gateway_url": "http://gateway.example" });
+        let (s, _) = post_settings(&app, &token, body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "http chat url");
+
+        let mut body = get_settings(&app, &token).await;
+        body["servicenow"] = json!({ "instance_url": "https://example.service-now.com" });
+        body["chat"] = json!({ "gateway_url": "https://gateway.example" });
+        let (s, out) = post_settings(&app, &token, body).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+
+        // A later update that omits both blocks must not wipe them.
+        let mut body = get_settings(&app, &token).await;
+        let obj = body.as_object_mut().unwrap();
+        obj.remove("servicenow");
+        obj.remove("chat");
+        body["chat_history_enabled"] = json!(true);
+        let (s, out) = post_settings(&app, &token, body).await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        let now = get_settings(&app, &token).await;
+        assert_eq!(now["servicenow"]["instance_url"], "https://example.service-now.com");
+        assert_eq!(now["chat"]["gateway_url"], "https://gateway.example");
+        assert_eq!(now["chat_history_enabled"], true);
     }
 
     #[tokio::test]
