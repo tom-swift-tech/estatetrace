@@ -374,3 +374,109 @@ controls:
     assert!(!names[0].is_empty());
     assert!(names[0].iter().zip(&names[1]).all(|(a, b)| a != b), "names collide");
 }
+
+/// R5: Azure Policy evaluates a deployed string that starts with `[` as an ARM expression. The
+/// export does not verify how Bicep emits such a value, so it is not exported as supported.
+#[test]
+fn r5_leading_bracket_value_is_not_exported() {
+    for check in [
+        "{ field: name, operator: equals, value: \"[field('x')]\" }",
+        "{ field: type, operator: in, value: [\"[field('x')]\", b] }",
+    ] {
+        let e = export(&pack(check, "{ effect: audit }"));
+        assert!(!e.supported, "{check} must not export");
+        assert!(e.reason.contains("'['"), "{check}: {}", e.reason);
+        assert!(e.bicep.is_empty(), "{check}: {}", e.bicep);
+    }
+    let e = export(&pack(
+        "{ field: name, operator: equals, value: \"x[1]\" }",
+        "{ effect: audit }",
+    ));
+    assert!(e.supported, "{}", e.reason);
+    assert!(e.bicep.contains("notEquals: 'x[1]'"), "{}", e.bicep);
+}
+
+#[test]
+fn r5_leading_bracket_dine_resource_type_is_not_exported() {
+    let yaml = r#"
+schema_version: 1
+id: DIAG
+name: Diag
+revision: "1"
+controls:
+  - id: LOG-SA
+    source: { document: "Std", revision: "1", clause: "6.2" }
+    owner: Sec
+    severity: high
+    targets:
+      - resource_type: "Microsoft.Storage/storageAccounts"
+        check: { field: properties.diagnosticsWorkspace, operator: nonempty }
+    azure_remediation: { effect: deployIfNotExists }
+"#;
+    let mut p = parse_pack_yaml(yaml).unwrap();
+    p.controls[0].targets[0].resource_type = Some("[field('x')]".into());
+    let e = suggest_and_preview(&p, "LOG-SA", &[], &[], "/subscriptions/s1").unwrap();
+    assert!(!e.supported, "leading '[' resource_type must not export");
+    assert!(e.bicep.is_empty(), "{}", e.bicep);
+}
+
+#[test]
+fn r5_leading_bracket_tag_name_on_modify_is_not_exported() {
+    let e = export(&pack(
+        "{ field: \"tags.[x]\", operator: exists }",
+        "{ effect: modify, inherit_from: resource_group }",
+    ));
+    assert!(!e.supported, "leading '[' tag name must not export");
+    assert!(e.bicep.is_empty(), "{}", e.bicep);
+}
+
+/// R6: ids that differ only by case or `_` versus `-` must not share a resource name, while a
+/// plain lowercase id keeps its exact name.
+#[test]
+fn r6_ids_differing_by_case_or_separator_get_distinct_names() {
+    let ids = ["FIN_014", "FIN-014", "fin_014", "fin-014"];
+    let mut assignment_names = Vec::new();
+    for id in ids {
+        let mut p = pack("{ field: tags.Env, operator: exists }", "{ effect: audit }");
+        p.controls[0].id = id.into();
+        let e = suggest_and_preview(&p, id, &[], &[], "/subscriptions/s1").unwrap();
+        assert!(e.supported, "{id}: {}", e.reason);
+        let names: Vec<&str> = e
+            .bicep
+            .lines()
+            .filter_map(|l| l.trim_start().strip_prefix("name: '"))
+            .map(|r| &r[..r.find('\'').unwrap()])
+            .collect();
+        assignment_names.push(names.last().unwrap().to_string());
+    }
+    for i in 0..ids.len() {
+        for j in (i + 1)..ids.len() {
+            assert_ne!(
+                assignment_names[i], assignment_names[j],
+                "{} and {} collide",
+                ids[i], ids[j]
+            );
+        }
+    }
+    assert_eq!(assignment_names[3], "estatetrace-fin-014");
+}
+
+/// R7: a deny whose audit suggestion is also unsupported reports that audit reason, not a
+/// suggestion that does not exist.
+#[test]
+fn r7_deny_passes_the_real_audit_reason_through() {
+    let e = export(&pack(
+        "{ field: name, operator: matches, value: '^x' }",
+        "{ effect: deny }",
+    ));
+    assert!(!e.supported);
+    assert!(e.reason.contains("matches"), "{}", e.reason);
+    assert!(e.bicep.is_empty(), "{}", e.bicep);
+}
+
+#[test]
+fn r7_deny_with_exportable_audit_keeps_the_audit_suggestion() {
+    let e = export(&pack("{ field: tags.Env, operator: exists }", "{ effect: deny }"));
+    assert!(!e.supported);
+    assert!(e.bicep.contains("effect: 'audit'"), "{}", e.bicep);
+}
