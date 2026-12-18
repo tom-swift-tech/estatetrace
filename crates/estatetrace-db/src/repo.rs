@@ -1660,19 +1660,6 @@ pub async fn delete_known_network(pool: &SqlitePool, id: &str) -> Result<bool> {
     Ok(res.rows_affected() > 0)
 }
 
-pub async fn replace_network_exposure_findings(
-    pool: &SqlitePool,
-    results: &[NetworkExposureResult],
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM network_exposure_findings")
-        .execute(&mut *tx)
-        .await?;
-    insert_network_exposure_rows(&mut tx, results).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Replace the network-exposure findings of the subscriptions in `scanned` with `results`, in one
 /// transaction. Rows of any other subscription are kept, so a narrower scan never erases
 /// tenant-wide results (review M6). An empty `scanned` deletes nothing.
