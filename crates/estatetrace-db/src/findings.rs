@@ -227,6 +227,17 @@ pub async fn close_findings_for_pack(
     pack_id: &str,
     reason: CloseReason,
 ) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    close_findings_for_pack_in(&mut conn, pack_id, reason).await
+}
+
+/// Connection form of `close_findings_for_pack`, so a caller can close findings inside its own
+/// transaction (a revision save that displaces the active revision).
+pub(crate) async fn close_findings_for_pack_in(
+    conn: &mut sqlx::SqliteConnection,
+    pack_id: &str,
+    reason: CloseReason,
+) -> Result<u64> {
     let res = sqlx::query(
         "UPDATE finding_intervals SET closed_at = ?, close_reason = ?
          WHERE pack_id = ? AND closed_at IS NULL",
@@ -234,7 +245,7 @@ pub async fn close_findings_for_pack(
     .bind(Utc::now().to_rfc3339())
     .bind(reason.as_str())
     .bind(pack_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(res.rows_affected())
 }
@@ -255,13 +266,20 @@ const FINDING_SELECT: &str = "SELECT f.id, f.pack_id, f.pack_revision, f.clause_
             ORDER BY p.rowid DESC LIMIT 1) END AS pred
     FROM finding_intervals f";
 
-fn parse_time(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s)
-        .map(|d| d.with_timezone(&Utc))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+/// Parse a stored finding timestamp. A corrupt value is logged with its row id and falls back to
+/// `MIN_UTC`, so the finding stays actionable instead of hidden in grace forever (spec §7, review L7a).
+fn parse_time(row_id: &str, field: &str, s: &str) -> DateTime<Utc> {
+    match DateTime::parse_from_rfc3339(s) {
+        Ok(d) => d.with_timezone(&Utc),
+        Err(e) => {
+            tracing::warn!(row_id, field, value = s, error = %e, "corrupt stored timestamp, using MIN_UTC");
+            DateTime::<Utc>::MIN_UTC
+        }
+    }
 }
 
 fn map_finding(row: &SqliteRow) -> FindingInterval {
+    let id: String = row.get("id");
     let evidence: Value = serde_json::from_str(row.get::<&str, _>("evidence_json"))
         .unwrap_or(Value::Null);
     let pred: Option<String> = row.get("pred");
@@ -273,7 +291,7 @@ fn map_finding(row: &SqliteRow) -> FindingInterval {
         None => (None, None),
     };
     FindingInterval {
-        id: row.get("id"),
+        id: id.clone(),
         pack_id: row.get("pack_id"),
         pack_revision: row.get("pack_revision"),
         clause_revision: row.get("clause_revision"),
@@ -287,11 +305,13 @@ fn map_finding(row: &SqliteRow) -> FindingInterval {
         detail: row.get("detail"),
         grace_period_hours: evidence.get("grace_period_hours").and_then(|v| v.as_u64()),
         evidence,
-        opened_at: parse_time(row.get("opened_at")),
+        opened_at: parse_time(&id, "opened_at", row.get("opened_at")),
         opened_scan_id: row.get("opened_scan_id"),
-        last_evaluated_at: parse_time(row.get("last_evaluated_at")),
+        last_evaluated_at: parse_time(&id, "last_evaluated_at", row.get("last_evaluated_at")),
         last_scan_id: row.get("last_scan_id"),
-        closed_at: row.get::<Option<&str>, _>("closed_at").map(parse_time),
+        closed_at: row
+            .get::<Option<&str>, _>("closed_at")
+            .map(|t| parse_time(&id, "closed_at", t)),
         close_reason: row
             .get::<Option<&str>, _>("close_reason")
             .and_then(CloseReason::parse),
@@ -344,15 +364,19 @@ pub async fn findings_for_resource(pool: &SqlitePool, resource_id: &str) -> Resu
     Ok(rows.iter().map(map_finding).collect())
 }
 
-/// Start time of the newest finished scan (`complete` or `partial`), used to flag findings
-/// whose `last_evaluated_at` is older (stale: not re-evaluated by the last scan).
+/// Start time of the newest finished resource-graph scan (`complete` or `partial`), used to flag
+/// findings whose `last_evaluated_at` is older (stale: not re-evaluated by the last scan).
+/// Only `azure_resource_graph` runs count: pack evaluations happen in those runs, so a finished
+/// `azure_network_exposure` run must not become the cutoff (review M4, which made every
+/// finding stale after a network scan).
 pub async fn last_finished_scan_started_at(pool: &SqlitePool) -> Result<Option<DateTime<Utc>>> {
-    let row: Option<(String,)> = sqlx::query_as(
-        "SELECT started_at FROM scan_runs
-         WHERE finished_at IS NOT NULL AND completeness IN ('complete', 'partial')
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, started_at FROM scan_runs
+         WHERE source = 'azure_resource_graph'
+           AND finished_at IS NOT NULL AND completeness IN ('complete', 'partial')
          ORDER BY started_at DESC LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|r| parse_time(&r.0)))
+    Ok(row.map(|(id, started)| parse_time(&id, "started_at", &started)))
 }
