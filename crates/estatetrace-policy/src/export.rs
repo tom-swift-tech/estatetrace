@@ -1,4 +1,4 @@
-use crate::pack::{AzureRemediation, Control, Operator, PolicyPack};
+use crate::pack::{is_safe_tag_name, AzureRemediation, Control, Leaf, Operator, PolicyPack};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone)]
@@ -86,6 +86,172 @@ pub fn suggest_and_preview(
 const BUILTIN_INHERIT_TAG_IF_MISSING: &str =
     "/providers/Microsoft.Authorization/policyDefinitions/ea3f2387-9b95-492a-a190-fcdc54f7b070";
 
+/// Quote `s` as a Bicep string literal. Escapes `\`, `'`, `${` (interpolation), line breaks, tabs
+/// and every other control character, so no pack- or request-sourced text can end the literal
+/// or open an interpolation. Plain text comes out as `'text'`, as before.
+fn bicep_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            // Only `${` opens an interpolation; the `{` is then emitted as ordinary text.
+            '$' if chars.peek() == Some(&'{') => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Make `s` safe to place after `//`: every line break or other control character becomes a
+/// space, so a hostile value cannot start a new (uncommented) line.
+fn bicep_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// A deterministic resource-name fragment: lowercase `[a-z0-9-]` only, at most 41 characters.
+/// Azure caps policy definition and assignment names at 64: the fixed `estatetrace-` prefix
+/// (12) plus the longest suffix `-modify-tag` (11) leave 41 for the fragment, so every
+/// generated name fits whatever the id.
+/// `_` becomes `-` and ASCII letters are lowercased (the long-standing export naming, so
+/// ordinary ids keep their exact output). An id holding any other character, or one that is
+/// truncated, gets a hash suffix of the original so that two distinct ids cannot collide.
+fn policy_resource_name(s: &str) -> String {
+    const MAX: usize = 41;
+    let mut changed = false;
+    let mapped: String = s
+        .chars()
+        .map(|c| match c {
+            '_' => '-',
+            c if c.is_ascii_alphanumeric() || c == '-' => c.to_ascii_lowercase(),
+            _ => {
+                changed = true;
+                '-'
+            }
+        })
+        .collect();
+    if !changed && mapped.len() <= MAX {
+        return mapped;
+    }
+    // FNV-1a 32-bit: stable across runs and platforms, no dependency needed.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let suffix = format!("-{h:08x}");
+    let keep: String = mapped.chars().take(MAX - suffix.len()).collect();
+    format!("{keep}{suffix}")
+}
+
+/// Policy field expression for the fields whose alias is verified: `tags.*`, `type`,
+/// `location`, `name` and `kind`. Anything else is not exported (H2).
+fn verified_field_expr(field: &str) -> Option<String> {
+    if let Some(tag) = field.strip_prefix("tags.") {
+        // The tag lands inside an ARM expression string; a quote or control character
+        // cannot be expressed there.
+        return (!tag.is_empty() && is_safe_tag_name(tag)).then(|| format!("tags['{tag}']"));
+    }
+    matches!(field, "type" | "location" | "name" | "kind").then(|| field.to_string())
+}
+
+/// The control's one target and one leaf. An export renders a single condition, so a control
+/// with several targets, several leaves (`all_of`) or a target filter would be encoded only in
+/// part; those are not exportable rather than silently truncated.
+fn single_check(control: &Control) -> Result<&Leaf, String> {
+    let targets = control.effective_targets();
+    let [target] = targets.as_slice() else {
+        return Err("control has several targets; export encodes a single check".to_string());
+    };
+    if target.filter.is_some() {
+        return Err("control has a target filter that the export cannot encode".to_string());
+    }
+    match target.check.leaves() {
+        [leaf] => Ok(leaf),
+        [] => Err("control has no check to export".to_string()),
+        _ => Err("control has several checks (all_of); export encodes a single check".to_string()),
+    }
+}
+
+/// The `if` condition for an audit export, or the reason it cannot be exported faithfully.
+/// Only `in`, `equals` and `exists` map to a verified Azure Policy condition (H2).
+fn audit_condition(control: &Control) -> Result<String, String> {
+    let leaf = single_check(control)?;
+    if !matches!(leaf.operator, Operator::In | Operator::Equals | Operator::Exists) {
+        return Err(format!(
+            "operator '{}' has no verified Azure Policy mapping; only in, equals and exists are exported",
+            leaf.operator.as_str()
+        ));
+    }
+    let field_expr = verified_field_expr(&leaf.field).ok_or_else(|| {
+        format!(
+            "field '{}' has no verified Azure Policy alias; only tags.*, type, location, name and kind are exported",
+            leaf.field
+        )
+    })?;
+    let field = bicep_str(&field_expr);
+    match leaf.operator {
+        Operator::In => {
+            let items = leaf
+                .value
+                .as_ref()
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().map(|v| v.as_str()).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| "'in' needs a list of strings to export".to_string())?;
+            let list = items.into_iter().map(bicep_str).collect::<Vec<_>>().join(", ");
+            Ok(format!("field: {field}\n        notIn: [{list}]"))
+        }
+        Operator::Equals => {
+            let val = leaf
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "'equals' needs a string value to export".to_string())?;
+            Ok(format!("field: {field}\n        notEquals: {}", bicep_str(val)))
+        }
+        _ => Ok(format!("field: {field}\n        exists: false")),
+    }
+}
+
+/// An export that cannot be produced faithfully: `supported: false`, a reason, no Bicep.
+fn unsupported(
+    effect: &str,
+    reason: String,
+    control: &Control,
+    pack: &PolicyPack,
+) -> (String, bool, String, Vec<String>, String, Value) {
+    (
+        effect.into(),
+        false,
+        reason,
+        vec![],
+        String::new(),
+        json!({
+            "control_id": control.id,
+            "pack_id": pack.id,
+            "pack_revision": pack.revision,
+            "effect": effect,
+        }),
+    )
+}
+
 fn build_export(
     control: &Control,
     rem: &AzureRemediation,
@@ -98,17 +264,53 @@ fn build_export(
                 .primary_field()
                 .is_some_and(|f| f.starts_with("tags.")) =>
         {
+            if let Err(reason) = single_check(control) {
+                return unsupported("modify", reason, control, pack);
+            }
             let tag_name = control
                 .primary_field()
                 .unwrap_or_default()
                 .trim_start_matches("tags.");
             let inherit = rem.inherit_from.clone().unwrap_or_else(|| "resource_group".into());
-            let use_builtin = inherit.eq_ignore_ascii_case("resource_group")
-                && rem.when.as_deref().unwrap_or("absent").eq_ignore_ascii_case("absent");
+            // `parent_fn` is the policy function that supplies the tag value.
+            let parent_fn = if inherit.eq_ignore_ascii_case("resource_group") {
+                "resourceGroup()"
+            } else if inherit.eq_ignore_ascii_case("subscription") {
+                "subscription()"
+            } else {
+                return unsupported(
+                    "modify",
+                    format!("inherit_from '{inherit}' is not exportable; use resource_group or subscription"),
+                    control,
+                    pack,
+                );
+            };
+            if let Some(when) = rem.when.as_deref() {
+                // The export only ever fills a tag that is missing ('absent').
+                if !when.eq_ignore_ascii_case("absent") {
+                    return unsupported(
+                        "modify",
+                        format!("modify 'when: {when}' is not exportable; only 'absent' is supported"),
+                        control,
+                        pack,
+                    );
+                }
+            }
+            if !is_safe_tag_name(tag_name) || tag_name.is_empty() {
+                return unsupported(
+                    "modify",
+                    "tag name holds characters that cannot be exported".into(),
+                    control,
+                    pack,
+                );
+            }
+            // The Azure built-in exists for the resource group only; a subscription parent
+            // needs a custom definition.
+            let use_builtin = parent_fn == "resourceGroup()";
             let bicep = if use_builtin {
                 render_builtin_inherit_tag_bicep(control, tag_name, target_scope)
             } else {
-                render_modify_tag_bicep(control, tag_name, &inherit, target_scope)
+                render_modify_tag_bicep(control, tag_name, &inherit, parent_fn, target_scope)
             };
             let mapping = json!({
                 "control_id": control.id,
@@ -134,7 +336,32 @@ fn build_export(
             )
         }
         "deployIfNotExists" => {
-            let bicep = render_dine_diagnostics_bicep(control, target_scope);
+            // No default target type: a kind-only or `*` target has no single resource type
+            // to attach diagnostics to, so it is not exported.
+            // The diagnostics definition names one resource type, so a multi-target control
+            // (or one with a target filter) would be encoded only in part.
+            let targets = control.effective_targets();
+            if targets.len() > 1 || targets.iter().any(|t| t.filter.is_some()) {
+                return unsupported(
+                    "deployIfNotExists",
+                    "deployIfNotExists export supports one unfiltered target".into(),
+                    control,
+                    pack,
+                );
+            }
+            let target_type = targets
+                .iter()
+                .find_map(|t| t.resource_type.filter(|rt| *rt != "*"))
+                .map(str::to_string);
+            let Some(target_type) = target_type else {
+                return unsupported(
+                    "deployIfNotExists",
+                    "deployIfNotExists export needs a target with a specific resource_type".into(),
+                    control,
+                    pack,
+                );
+            };
+            let bicep = render_dine_diagnostics_bicep(control, &target_type, target_scope);
             let mapping = json!({
                 "control_id": control.id,
                 "pack_id": pack.id,
@@ -160,16 +387,15 @@ fn build_export(
             false,
             "Blocking deny requires explicit policy-owner approval; defaulting suggestion to audit".into(),
             vec![],
-            render_audit_bicep(control, target_scope),
+            render_audit_bicep(control, target_scope).unwrap_or_default(),
             json!({
                 "control_id": control.id,
                 "effect": "audit",
                 "requested_effect": "deny",
             }),
         ),
-        _ => {
-            let bicep = render_audit_bicep(control, target_scope);
-            (
+        _ => match render_audit_bicep(control, target_scope) {
+            Ok(bicep) => (
                 "audit".into(),
                 true,
                 "Audit / review when correct value is unknown or modification could disrupt service".into(),
@@ -181,15 +407,17 @@ fn build_export(
                     "pack_revision": pack.revision,
                     "effect": "audit",
                 }),
-            )
-        }
+            ),
+            Err(reason) => unsupported("audit", reason, control, pack),
+        },
     }
 }
 
 fn render_builtin_inherit_tag_bicep(control: &Control, tag_name: &str, scope: &str) -> String {
+    let id_safe = policy_resource_name(&control.id);
     format!(
-        r#"// EstateTrace export for control {id} (clause {clause})
-// Scope: {scope}
+        r#"// EstateTrace export for control {id_c} (clause {clause_c})
+// Scope: {scope_c}
 // Definition: Azure built-in "Inherit a tag from the resource group if missing"
 // Effect: modify — supplies missing tag from resource group
 // Future creates/updates only. Trigger a remediation task separately for existing resources.
@@ -198,8 +426,8 @@ fn render_builtin_inherit_tag_bicep(control: &Control, tag_name: &str, scope: &s
 
 targetScope = 'subscription'
 
-@description('Tag name required by control {id}')
-param tagName string = '{tag_name}'
+@description({description})
+param tagName string = {tag_name}
 
 @description('Location for the policy assignment managed identity')
 param managedIdentityLocation string = deployment().location
@@ -208,9 +436,9 @@ param managedIdentityLocation string = deployment().location
 var tagContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4a9ae827-6dc8-4573-8ac7-8239d42aa03f')
 
 resource assignment 'Microsoft.Authorization/policyAssignments@2022-06-01' = {{
-  name: 'estatetrace-{id_safe}'
+  name: {assignment_name}
   properties: {{
-    displayName: 'EstateTrace {id} (built-in inherit tag)'
+    displayName: {display_name}
     policyDefinitionId: '{builtin_id}'
     parameters: {{
       tagName: {{
@@ -233,28 +461,37 @@ resource roleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }}
 }}
 "#,
-        id = control.id,
-        id_safe = control.id.replace('_', "-").to_ascii_lowercase(),
-        clause = control.source.clause,
-        scope = scope,
-        tag_name = tag_name,
+        id_c = bicep_comment(&control.id),
+        clause_c = bicep_comment(&control.source.clause),
+        scope_c = bicep_comment(scope),
+        description = bicep_str(&format!("Tag name required by control {}", control.id)),
+        tag_name = bicep_str(tag_name),
+        assignment_name = bicep_str(&format!("estatetrace-{id_safe}")),
+        display_name = bicep_str(&format!("EstateTrace {} (built-in inherit tag)", control.id)),
         builtin_id = BUILTIN_INHERIT_TAG_IF_MISSING,
     )
 }
 
-fn render_modify_tag_bicep(control: &Control, tag_name: &str, inherit_from: &str, scope: &str) -> String {
+fn render_modify_tag_bicep(
+    control: &Control,
+    tag_name: &str,
+    inherit_from: &str,
+    parent_fn: &str,
+    scope: &str,
+) -> String {
+    let id_safe = policy_resource_name(&control.id);
     format!(
-        r#"// EstateTrace export for control {id} (clause {clause})
-// Scope: {scope}
-// Effect: modify — supplies missing tag from {inherit}
+        r#"// EstateTrace export for control {id_c} (clause {clause_c})
+// Scope: {scope_c}
+// Effect: modify — supplies missing tag from {inherit_c}
 // Future creates/updates only. Select a remediation task separately for existing resources.
 // To stop future corrections: delete or unassign this policy assignment.
 // Restoring prior values requires a separate authorized change.
 
 targetScope = 'subscription'
 
-@description('Tag name required by control {id}')
-param tagName string = '{tag_name}'
+@description({description})
+param tagName string = {tag_name}
 
 @description('Location for the policy assignment managed identity')
 param managedIdentityLocation string = deployment().location
@@ -263,9 +500,9 @@ param managedIdentityLocation string = deployment().location
 var tagContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4a9ae827-6dc8-4573-8ac7-8239d42aa03f')
 
 resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
-  name: 'estatetrace-{id_safe}-modify-tag'
+  name: {def_name}
   properties: {{
-    displayName: 'EstateTrace {id} require tag'
+    displayName: {def_display}
     mode: 'Indexed'
     policyRule: {{
       if: {{
@@ -275,7 +512,7 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
             exists: false
           }}
           {{
-            value: '[resourceGroup().tags[\'${{tagName}}\']]'
+            value: '[{parent_fn}.tags[\'${{tagName}}\']]'
             notEquals: ''
           }}
         ]
@@ -290,7 +527,7 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
             {{
               operation: 'add'
               field: 'tags[\'${{tagName}}\']'
-              value: '[resourceGroup().tags[\'${{tagName}}\']]'
+              value: '[{parent_fn}.tags[\'${{tagName}}\']]'
             }}
           ]
         }}
@@ -300,9 +537,9 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
 }}
 
 resource assignment 'Microsoft.Authorization/policyAssignments@2022-06-01' = {{
-  name: 'estatetrace-{id_safe}'
+  name: {assignment_name}
   properties: {{
-    displayName: 'EstateTrace {id}'
+    displayName: {assignment_display}
     policyDefinitionId: policyDef.id
   }}
   identity: {{
@@ -320,26 +557,26 @@ resource roleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }}
 }}
 "#,
-        id = control.id,
-        id_safe = control.id.replace('_', "-").to_ascii_lowercase(),
-        clause = control.source.clause,
-        scope = scope,
-        inherit = inherit_from,
-        tag_name = tag_name,
+        id_c = bicep_comment(&control.id),
+        clause_c = bicep_comment(&control.source.clause),
+        scope_c = bicep_comment(scope),
+        inherit_c = bicep_comment(inherit_from),
+        description = bicep_str(&format!("Tag name required by control {}", control.id)),
+        tag_name = bicep_str(tag_name),
+        def_name = bicep_str(&format!("estatetrace-{id_safe}-modify-tag")),
+        def_display = bicep_str(&format!("EstateTrace {} require tag", control.id)),
+        assignment_name = bicep_str(&format!("estatetrace-{id_safe}")),
+        assignment_display = bicep_str(&format!("EstateTrace {}", control.id)),
+        parent_fn = parent_fn,
     )
 }
 
-fn render_dine_diagnostics_bicep(control: &Control, scope: &str) -> String {
-    let target_type = control
-        .effective_targets()
-        .iter()
-        .find_map(|t| t.resource_type.filter(|rt| *rt != "*"))
-        .unwrap_or("Microsoft.KeyVault/vaults")
-        .to_string();
+fn render_dine_diagnostics_bicep(control: &Control, target_type: &str, scope: &str) -> String {
+    let id_safe = policy_resource_name(&control.id);
     format!(
-        r#"// EstateTrace export for control {id}
-// Scope: {scope}
-// Target resource type: {target_type}
+        r#"// EstateTrace export for control {id_c}
+// Scope: {scope_c}
+// Target resource type: {target_type_c}
 // Effect: deployIfNotExists — diagnostic settings
 // Show evaluation delay, identity, permissions and expected cost to operators.
 
@@ -354,14 +591,14 @@ param managedIdentityLocation string = deployment().location
 var logAnalyticsContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '92aaf0da-9dab-42b6-94a3-d43ce8d16293')
 
 resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
-  name: 'estatetrace-{id_safe}-diag'
+  name: {def_name}
   properties: {{
-    displayName: 'EstateTrace {id} diagnostics'
+    displayName: {def_display}
     mode: 'Indexed'
     policyRule: {{
       if: {{
         field: 'type'
-        equals: '{target_type}'
+        equals: {target_type}
       }}
       then: {{
         effect: 'deployIfNotExists'
@@ -394,7 +631,7 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
                 }}
                 resources: [
                   {{
-                    type: '{target_type}/providers/diagnosticSettings'
+                    type: {diag_type}
                     apiVersion: '2021-05-01-preview'
                     name: '[concat(parameters(\'resourceName\'), \'/Microsoft.Insights/setByPolicy\')]'
                     properties: {{
@@ -431,9 +668,9 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
 }}
 
 resource assignment 'Microsoft.Authorization/policyAssignments@2022-06-01' = {{
-  name: 'estatetrace-{id_safe}'
+  name: {assignment_name}
   properties: {{
-    displayName: 'EstateTrace {id}'
+    displayName: {assignment_display}
     policyDefinitionId: policyDef.id
     parameters: {{
       workspaceId: {{
@@ -456,55 +693,32 @@ resource roleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }}
 }}
 "#,
-        id = control.id,
-        id_safe = control.id.replace('_', "-").to_ascii_lowercase(),
-        scope = scope,
-        target_type = target_type,
+        id_c = bicep_comment(&control.id),
+        scope_c = bicep_comment(scope),
+        target_type_c = bicep_comment(target_type),
+        def_name = bicep_str(&format!("estatetrace-{id_safe}-diag")),
+        def_display = bicep_str(&format!("EstateTrace {} diagnostics", control.id)),
+        target_type = bicep_str(target_type),
+        diag_type = bicep_str(&format!("{target_type}/providers/diagnosticSettings")),
+        assignment_name = bicep_str(&format!("estatetrace-{id_safe}")),
+        assignment_display = bicep_str(&format!("EstateTrace {}", control.id)),
     )
 }
 
-fn render_audit_bicep(control: &Control, scope: &str) -> String {
-    let leaf = control
-        .effective_targets()
-        .first()
-        .and_then(|t| t.check.leaves().first().cloned());
-    let field = leaf.as_ref().map(|l| l.field.as_str()).unwrap_or_default();
-    let field_expr = if let Some(tag) = field.strip_prefix("tags.") {
-        format!("tags['{tag}']")
-    } else {
-        field.to_string()
-    };
-    let value = leaf.as_ref().and_then(|l| l.value.as_ref());
-    let condition = match leaf.as_ref().map(|l| l.operator) {
-        Some(Operator::In) => {
-            let list = value
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(|s| format!("'{s}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            format!("field: '{field_expr}'\n        notIn: [{list}]")
-        }
-        Some(Operator::Equals) => {
-            let val = value.and_then(|v| v.as_str()).unwrap_or("");
-            format!("field: '{field_expr}'\n        notEquals: '{val}'")
-        }
-        _ => format!("field: '{field_expr}'\n        exists: false"),
-    };
-    format!(
-        r#"// EstateTrace export for control {id} — audit
-// Scope: {scope}
+/// Audit definition for the control's first check, or the reason it is not exportable.
+fn render_audit_bicep(control: &Control, scope: &str) -> Result<String, String> {
+    let condition = audit_condition(control)?;
+    let id_safe = policy_resource_name(&control.id);
+    Ok(format!(
+        r#"// EstateTrace export for control {id_c} — audit
+// Scope: {scope_c}
 
 targetScope = 'subscription'
 
 resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
-  name: 'estatetrace-{id_safe}-audit'
+  name: {def_name}
   properties: {{
-    displayName: 'EstateTrace {id} audit'
+    displayName: {def_display}
     mode: 'Indexed'
     policyRule: {{
       if: {{
@@ -518,18 +732,21 @@ resource policyDef 'Microsoft.Authorization/policyDefinitions@2021-06-01' = {{
 }}
 
 resource assignment 'Microsoft.Authorization/policyAssignments@2022-06-01' = {{
-  name: 'estatetrace-{id_safe}'
+  name: {assignment_name}
   properties: {{
-    displayName: 'EstateTrace {id}'
+    displayName: {assignment_display}
     policyDefinitionId: policyDef.id
   }}
 }}
 "#,
-        id = control.id,
-        id_safe = control.id.replace('_', "-").to_ascii_lowercase(),
-        scope = scope,
+        id_c = bicep_comment(&control.id),
+        scope_c = bicep_comment(scope),
+        def_name = bicep_str(&format!("estatetrace-{id_safe}-audit")),
+        def_display = bicep_str(&format!("EstateTrace {} audit", control.id)),
+        assignment_name = bicep_str(&format!("estatetrace-{id_safe}")),
+        assignment_display = bicep_str(&format!("EstateTrace {}", control.id)),
         condition = condition,
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -570,5 +787,34 @@ controls:
         assert!(preview.bicep.contains("Microsoft.Storage/storageAccounts"));
         assert!(!preview.bicep.contains("Microsoft.KeyVault/vaults"));
         assert!(preview.overlap_warning.is_some());
+    }
+
+    #[test]
+    fn bicep_str_escapes_quote_interpolation_and_line_breaks() {
+        assert_eq!(bicep_str("plain"), "'plain'");
+        assert_eq!(bicep_str("a'b"), r"'a\'b'");
+        assert_eq!(bicep_str("${x}"), r"'\${x}'");
+        assert_eq!(bicep_str("$x {y}"), "'$x {y}'");
+        assert_eq!(bicep_str("a\\b\n\r\t"), r"'a\\b\n\r\t'");
+        assert_eq!(bicep_str("\u{7}"), r"'\u{7}'");
+    }
+
+    #[test]
+    fn bicep_comment_strips_line_breaks() {
+        let c = bicep_comment("a\nb\rc\u{2028}d");
+        assert_eq!(c, "a b c d");
+    }
+
+    #[test]
+    fn policy_resource_name_is_plain_deterministic_and_bounded() {
+        assert_eq!(policy_resource_name("FIN_014"), "fin-014");
+        let a = policy_resource_name("A.B");
+        assert_ne!(a, policy_resource_name("A-B"));
+        assert_eq!(a, policy_resource_name("A.B"));
+        let long = policy_resource_name(&"x".repeat(100));
+        assert_eq!(long.len(), 41);
+        // prefix + fragment + longest suffix stays within Azure's 64-character name limit
+        assert!(format!("estatetrace-{long}-modify-tag").len() <= 64);
+        assert!(long.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 }
