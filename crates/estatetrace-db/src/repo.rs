@@ -404,6 +404,17 @@ pub async fn get_checkpoint(
     Ok(row.and_then(|r| r.0))
 }
 
+/// Drop the resume checkpoint of one subscription, so the next pass starts from the beginning
+/// (review M5). A failed resumed pass must clear it, or an expired token wedges the subscription.
+pub async fn clear_checkpoint(pool: &SqlitePool, source: &str, subscription_id: &str) -> Result<()> {
+    sqlx::query("UPDATE source_coverage SET last_checkpoint = NULL WHERE source = ? AND subscription_id = ?")
+        .bind(source)
+        .bind(subscription_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn get_last_success(
     pool: &SqlitePool,
     source: &str,
@@ -549,6 +560,47 @@ pub async fn list_latest_resources(pool: &SqlitePool) -> Result<Vec<ResourceObse
          JOIN resource_observations o ON o.id = l.observation_id
          ORDER BY o.name",
     )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(map_obs).collect())
+}
+
+/// Row shape of the latest-observation join (`latest_resources` x `resource_observations`).
+type ObservationRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+);
+
+/// Latest observation of every resource in one subscription (review L8: scans read one
+/// subscription at a time). Same ordering as `list_latest_resources`.
+pub async fn list_latest_resources_for_subscription(
+    pool: &SqlitePool,
+    subscription_id: &str,
+) -> Result<Vec<ResourceObservation>> {
+    let rows = sqlx::query_as::<_, ObservationRow>(
+        "SELECT o.id, o.provider, o.resource_id, o.tenant_id, o.subscription_id, o.resource_type, o.name,
+                o.location, o.resource_group, o.tags_json, o.properties_json, o.scan_id, o.observation_time,
+                o.evidence_available, o.lifecycle_epoch, o.arm_meta_json
+         FROM latest_resources l
+         JOIN resource_observations o ON o.id = l.observation_id
+         WHERE l.subscription_id = ?
+         ORDER BY o.name",
+    )
+    .bind(subscription_id)
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(map_obs).collect())
@@ -704,33 +756,27 @@ pub async fn list_changes_for_resource(pool: &SqlitePool, resource_id: &str) -> 
         .collect())
 }
 
-pub async fn list_recent_changes(pool: &SqlitePool, limit: i64) -> Result<Vec<ChangeEvent>> {
-    let rows = sqlx::query_as::<
-        _,
-        (
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-            String,
-        ),
-    >(
-        "SELECT id, resource_id, subscription_id, source_event_id, label, event_time, observation_time,
-                before_json, after_json, property_diffs_json
-         FROM change_events ORDER BY observation_time DESC LIMIT ?",
-    )
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(id, rid, sid, seid, label, et, ot, before, after, diffs)| ChangeEvent {
+/// Row shape of `change_events` as read by the recent-changes queries.
+type ChangeRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn map_change_rows(rows: Vec<ChangeRow>) -> Vec<ChangeEvent> {
+    rows.into_iter()
+        .map(|(id, rid, sid, seid, label, et, ot, before, after, diffs)| {
+            let event_time = et.and_then(|s| parse_stored_time(&id, "event_time", &s));
+            let observation_time =
+                parse_stored_time(&id, "observation_time", &ot).unwrap_or_else(Utc::now);
+            ChangeEvent {
                 id,
                 resource_id: ResourceId::new(rid),
                 subscription_id: SubscriptionId::new(sid),
@@ -742,22 +788,51 @@ pub async fn list_recent_changes(pool: &SqlitePool, limit: i64) -> Result<Vec<Ch
                     "confirmed_deleted" => ChangeLabel::ConfirmedDeleted,
                     _ => ChangeLabel::NewToInventory,
                 },
-                times: DualTime {
-                    event_time: et.and_then(|s| {
-                        DateTime::parse_from_rfc3339(&s)
-                            .ok()
-                            .map(|d| d.with_timezone(&Utc))
-                    }),
-                    observation_time: DateTime::parse_from_rfc3339(&ot)
-                        .map(|d| d.with_timezone(&Utc))
-                        .unwrap_or_else(|_| Utc::now()),
-                },
+                times: DualTime { event_time, observation_time },
                 before: before.and_then(|s| serde_json::from_str(&s).ok()),
                 after: after.and_then(|s| serde_json::from_str(&s).ok()),
                 property_diffs: serde_json::from_str(&diffs).unwrap_or(Value::Object(Default::default())),
-            },
-        )
-        .collect())
+            }
+        })
+        .collect()
+}
+
+pub async fn list_recent_changes(pool: &SqlitePool, limit: i64) -> Result<Vec<ChangeEvent>> {
+    let rows = sqlx::query_as::<_, ChangeRow>(
+        "SELECT id, resource_id, subscription_id, source_event_id, label, event_time, observation_time,
+                before_json, after_json, property_diffs_json
+         FROM change_events ORDER BY observation_time DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(map_change_rows(rows))
+}
+
+/// Recent change events of the given subscriptions only, newest first. The subscription filter
+/// runs before `LIMIT`, so untracked subscriptions cannot displace tracked ones (review L3).
+/// An empty scope returns no rows.
+pub async fn list_recent_changes_scoped(
+    pool: &SqlitePool,
+    subscription_ids: &[String],
+    limit: i64,
+) -> Result<Vec<ChangeEvent>> {
+    if subscription_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scope_json = serde_json::to_string(subscription_ids)?;
+    let rows = sqlx::query_as::<_, ChangeRow>(
+        "SELECT id, resource_id, subscription_id, source_event_id, label, event_time, observation_time,
+                before_json, after_json, property_diffs_json
+         FROM change_events
+         WHERE lower(subscription_id) IN (SELECT lower(value) FROM json_each(?1))
+         ORDER BY observation_time DESC LIMIT ?2",
+    )
+    .bind(scope_json)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(map_change_rows(rows))
 }
 
 pub async fn list_coverage(pool: &SqlitePool) -> Result<Vec<SourceCoverage>> {
@@ -887,15 +962,68 @@ pub async fn save_policy_pack(
     content: &Value,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
+    upsert_pack_revision(&mut tx, id, name, revision, owner, reviewed_by, activated, content).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Save `revision` as the only active revision of pack `id`, in one transaction (review L4).
+/// Returns the revisions that were active before, as `set_pack_active_revision` does.
+pub async fn save_and_activate_policy_pack(
+    pool: &SqlitePool,
+    id: &str,
+    name: &str,
+    revision: &str,
+    owner: Option<&str>,
+    reviewed_by: Option<&str>,
+    content: &Value,
+) -> Result<Vec<String>> {
+    let mut tx = pool.begin().await?;
+    let before: Vec<(String,)> =
+        sqlx::query_as("SELECT revision FROM policy_packs WHERE id = ? AND activated = 1")
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await?;
+    upsert_pack_revision(&mut tx, id, name, revision, owner, reviewed_by, true, content).await?;
+    tx.commit().await?;
+    Ok(before.into_iter().map(|r| r.0).collect())
+}
+
+/// Upsert one pack revision inside the caller's transaction. With `activated`, the other
+/// revisions of `id` are deactivated first, so the unique index of migration 008 never sees two
+/// active rows (review L4).
+#[allow(clippy::too_many_arguments)]
+async fn upsert_pack_revision(
+    conn: &mut sqlx::SqliteConnection,
+    id: &str,
+    name: &str,
+    revision: &str,
+    owner: Option<&str>,
+    reviewed_by: Option<&str>,
+    activated: bool,
+    content: &Value,
+) -> Result<()> {
     if activated {
-        // Migration 008 allows one activated revision per pack. Deactivate the others first, in
-        // this transaction, so the save never trips the unique index.
+        // Activating `revision` displaces the other active revisions. Close the pack's open findings
+        // with `pack_revision` in this same transaction, so a save never leaves intervals of the
+        // displaced revision open. Nothing displaced means nothing closed.
+        let displaced: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM policy_packs WHERE id = ? AND revision <> ? AND activated = 1",
+        )
+        .bind(id)
+        .bind(revision)
+        .fetch_one(&mut *conn)
+        .await?;
+        if displaced.0 > 0 {
+            crate::findings::close_findings_for_pack_in(&mut *conn, id, CloseReason::PackRevision)
+                .await?;
+        }
         sqlx::query(
             "UPDATE policy_packs SET activated = 0 WHERE id = ? AND revision <> ? AND activated = 1",
         )
         .bind(id)
         .bind(revision)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
     sqlx::query(
@@ -916,9 +1044,8 @@ pub async fn save_policy_pack(
     .bind(reviewed_by)
     .bind(content.to_string())
     .bind(Utc::now().to_rfc3339())
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
@@ -1541,6 +1668,36 @@ pub async fn replace_network_exposure_findings(
     sqlx::query("DELETE FROM network_exposure_findings")
         .execute(&mut *tx)
         .await?;
+    insert_network_exposure_rows(&mut tx, results).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Replace the network-exposure findings of the subscriptions in `scanned` with `results`, in one
+/// transaction. Rows of any other subscription are kept, so a narrower scan never erases
+/// tenant-wide results (review M6). An empty `scanned` deletes nothing.
+pub async fn replace_network_exposure_findings_for(
+    pool: &SqlitePool,
+    scanned: &[String],
+    results: &[NetworkExposureResult],
+) -> Result<()> {
+    let scanned_json = serde_json::to_string(scanned)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM network_exposure_findings WHERE subscription_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(scanned_json)
+    .execute(&mut *tx)
+    .await?;
+    insert_network_exposure_rows(&mut tx, results).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn insert_network_exposure_rows(
+    conn: &mut sqlx::SqliteConnection,
+    results: &[NetworkExposureResult],
+) -> Result<()> {
     for r in results {
         sqlx::query(
             "INSERT INTO network_exposure_findings(
@@ -1557,10 +1714,9 @@ pub async fn replace_network_exposure_findings(
         .bind(r.outcome.as_str())
         .bind(serde_json::to_string(r)?)
         .bind(r.evaluated_at.to_rfc3339())
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     }
-    tx.commit().await?;
     Ok(())
 }
 

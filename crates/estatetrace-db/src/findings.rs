@@ -227,6 +227,17 @@ pub async fn close_findings_for_pack(
     pack_id: &str,
     reason: CloseReason,
 ) -> Result<u64> {
+    let mut conn = pool.acquire().await?;
+    close_findings_for_pack_in(&mut conn, pack_id, reason).await
+}
+
+/// Connection form of `close_findings_for_pack`, so a caller can close findings inside its own
+/// transaction (a revision save that displaces the active revision).
+pub(crate) async fn close_findings_for_pack_in(
+    conn: &mut sqlx::SqliteConnection,
+    pack_id: &str,
+    reason: CloseReason,
+) -> Result<u64> {
     let res = sqlx::query(
         "UPDATE finding_intervals SET closed_at = ?, close_reason = ?
          WHERE pack_id = ? AND closed_at IS NULL",
@@ -234,7 +245,7 @@ pub async fn close_findings_for_pack(
     .bind(Utc::now().to_rfc3339())
     .bind(reason.as_str())
     .bind(pack_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await?;
     Ok(res.rows_affected())
 }
