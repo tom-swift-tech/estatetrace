@@ -542,6 +542,15 @@ pub fn lint_pack(pack: &PolicyPack, kinds: &ResourceKinds) -> Vec<LintIssue> {
         if !seen.insert(c.id.as_str()) {
             err(cid, "duplicate control id".into());
         }
+        if !is_valid_control_id(&c.id) {
+            err(
+                None,
+                format!(
+                    "control id {:?} must match ^[A-Za-z0-9._/-]{{1,64}}$",
+                    c.id
+                ),
+            );
+        }
         if c.owner.is_empty() {
             err(cid, "missing owner".into());
         }
@@ -631,12 +640,36 @@ pub fn lint_pack(pack: &PolicyPack, kinds: &ResourceKinds) -> Vec<LintIssue> {
     out
 }
 
+/// `^[A-Za-z0-9._/-]{1,64}$`: ids are embedded in exported Bicep and in resource names.
+/// `/` is allowed beyond the spec's `^[A-Za-z0-9._-]{1,64}$` because the catalog compiler
+/// mints variant ids as `<control>/<variant>`; every export path escapes the id regardless.
+fn is_valid_control_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// A tag name that can be embedded in an exported policy expression: no quotes and no
+/// control characters (newlines included).
+pub(crate) fn is_safe_tag_name(tag: &str) -> bool {
+    !tag.chars().any(|c| c == '\'' || c == '"' || c.is_control())
+}
+
 /// Operator-argument checks for one leaf. Every pattern must compile (invariant 16).
 fn lint_leaf(l: &Leaf, field_optional: bool) -> Vec<String> {
     let mut m = Vec::new();
     let op = l.operator.as_str();
     if l.field.trim().is_empty() && !field_optional {
         m.push(format!("{op} check has no field"));
+    }
+    if let Some(tag) = l.field.strip_prefix("tags.") {
+        if !is_safe_tag_name(tag) {
+            m.push(format!(
+                "tag name in field {:?} must not contain quotes or control characters",
+                l.field
+            ));
+        }
     }
     let is_count = |v: &Option<Value>| v.as_ref().and_then(|v| v.as_u64()).is_some();
     match l.operator {
