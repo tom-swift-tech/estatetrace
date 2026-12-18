@@ -1834,7 +1834,8 @@ async fn load_pilot(
 ) -> Result<Json<Value>, StatusCode> {
     require_mutation(&state, &headers)?;
     let pack = pilot_pack();
-    let content = serde_json::to_value(&pack).unwrap();
+    let content =
+        serde_json::to_value(&pack).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     db::save_policy_pack(
         &state.pool,
         &pack.id,
