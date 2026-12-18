@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api } from "../api";
+import { api, isScanRunning, SCAN_RUNNING_MESSAGE } from "../api";
 
 interface AclEntry {
   raw: string;
@@ -172,7 +172,7 @@ export default function NetworkExposure() {
               setMsg("Network exposure scan started in background. Click Refresh in a few seconds.");
               setTimeout(load, 2500);
             } catch (e: any) {
-              setMsg(e.message);
+              setMsg(isScanRunning(e) ? SCAN_RUNNING_MESSAGE : e.message);
             } finally {
               setBusy(false);
             }

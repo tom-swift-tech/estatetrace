@@ -48,13 +48,33 @@ async function sendWithSession(path: string, init: RequestInit): Promise<Respons
   return attempt();
 }
 
+/** A non-OK API response. `status` lets callers tell a conflict (409) from a failure. */
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+/** Shown when a scan trigger gets 409: the server holds its scan lock for the running scan. */
+export const SCAN_RUNNING_MESSAGE =
+  "A scan is already running. Wait for it to finish, then try again.";
+
+/** True when a scan trigger was refused because another scan holds the lock (HTTP 409). */
+export function isScanRunning(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 409;
+}
+
 export async function api<T = unknown>(
   path: string,
   init: RequestInit = {},
 ): Promise<T> {
   const res = await sendWithSession(path, init);
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, `${res.status} ${res.statusText}`);
   }
   const ct = res.headers.get("content-type") || "";
   if (ct.includes("application/json")) {
@@ -69,7 +89,7 @@ export async function apiBlob(
 ): Promise<Blob> {
   const res = await sendWithSession(path, init);
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}`);
+    throw new ApiError(res.status, `${res.status} ${res.statusText}`);
   }
   return res.blob();
 }
