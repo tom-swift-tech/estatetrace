@@ -14,6 +14,12 @@ pub fn start(state: AppState) {
     spawn_servicenow_loop(state);
 }
 
+/// Sleep between runs: a stored interval is untrusted (hand-edited settings.json), so the
+/// multiply saturates and the floor is 5 minutes (matches the API's accepted range).
+fn interval_sleep(mins: u64) -> Duration {
+    Duration::from_secs(mins.max(5).saturating_mul(60))
+}
+
 fn spawn_scan_loop(state: AppState) {
     tokio::spawn(async move {
         loop {
@@ -22,7 +28,7 @@ fn spawn_scan_loop(state: AppState) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 continue;
             }
-            tokio::time::sleep(Duration::from_secs(mins.max(1) * 60)).await;
+            tokio::time::sleep(interval_sleep(mins)).await;
 
             let tracked = db::tracked_subscription_ids(&state.pool)
                 .await
@@ -53,8 +59,8 @@ fn spawn_servicenow_loop(state: AppState) {
                 continue;
             };
 
-            let interval_mins = cfg.refresh_interval_minutes.max(1);
-            tokio::time::sleep(Duration::from_secs(interval_mins * 60)).await;
+            let interval_mins = cfg.refresh_interval_minutes;
+            tokio::time::sleep(interval_sleep(interval_mins)).await;
 
             let client = match ServiceNowClient::from_stored(cfg) {
                 Ok(c) => c,
@@ -123,4 +129,18 @@ fn spawn_servicenow_loop(state: AppState) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m15_interval_sleep_never_overflows_and_has_a_five_minute_floor() {
+        assert_eq!(interval_sleep(u64::MAX), Duration::from_secs(u64::MAX));
+        assert_eq!(interval_sleep(0), Duration::from_secs(300));
+        assert_eq!(interval_sleep(1), Duration::from_secs(300));
+        assert_eq!(interval_sleep(5), Duration::from_secs(300));
+        assert_eq!(interval_sleep(60), Duration::from_secs(3600));
+    }
 }
