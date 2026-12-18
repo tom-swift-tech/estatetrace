@@ -98,11 +98,10 @@ pub struct DropCheck {
 
 impl ScanGuards {
     pub fn check_drop(&self, previous_count: usize, missing: usize) -> DropCheck {
-        let drop_percent = if previous_count == 0 {
-            0
-        } else {
-            ((missing.min(previous_count) * 100) / previous_count) as u8
-        };
+        // `checked_div` is `None` only for a zero previous count, which reports 0%.
+        let drop_percent = (missing.min(previous_count) * 100)
+            .checked_div(previous_count)
+            .unwrap_or(0) as u8;
         let blocked = self.resource_drop_tolerance_percent < 100
             && missing as u64 >= self.resource_drop_min_count as u64
             && drop_percent > self.resource_drop_tolerance_percent;
@@ -121,6 +120,24 @@ impl ScanGuards {
             "resource count dropped {}% ({} of {previous_count} previous resources missing, {seen} seen); deletions not inferred (tolerance {}%)",
             c.drop_percent, c.missing, self.resource_drop_tolerance_percent
         )
+    }
+}
+
+impl Default for SettingsDoc {
+    fn default() -> Self {
+        Self {
+            scan_interval_minutes: 60,
+            operations_timezone: None,
+            chat_history_enabled: false,
+            retention: serde_json::json!({}),
+            production_mappings: serde_json::json!({}),
+            servicenow: None,
+            chat: None,
+            theme_path: None,
+            ownership: None,
+            scan_guards: ScanGuards::default(),
+            network_eval: crate::NetworkEvalConfig::default(),
+        }
     }
 }
 
@@ -169,23 +186,5 @@ mod scan_guard_tests {
         )
         .unwrap();
         assert_eq!(doc.scan_guards, ScanGuards::default());
-    }
-}
-
-impl Default for SettingsDoc {
-    fn default() -> Self {
-        Self {
-            scan_interval_minutes: 60,
-            operations_timezone: None,
-            chat_history_enabled: false,
-            retention: serde_json::json!({}),
-            production_mappings: serde_json::json!({}),
-            servicenow: None,
-            chat: None,
-            theme_path: None,
-            ownership: None,
-            scan_guards: ScanGuards::default(),
-            network_eval: crate::NetworkEvalConfig::default(),
-        }
     }
 }

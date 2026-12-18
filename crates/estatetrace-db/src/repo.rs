@@ -618,6 +618,8 @@ fn parse_stored_time(row_id: &str, field: &str, s: &str) -> Option<DateTime<Utc>
     }
 }
 
+// The tuple mirrors the SQL column list; a named struct would be a refactor.
+#[allow(clippy::type_complexity)]
 fn map_obs(
     row: (
         String,
@@ -951,6 +953,8 @@ pub async fn list_classification_rules(pool: &SqlitePool) -> Result<Vec<Classifi
         .collect())
 }
 
+// Many columns map 1:1 to the stored row; a param struct would be a refactor.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_policy_pack(
     pool: &SqlitePool,
     id: &str,
@@ -1199,6 +1203,8 @@ pub async fn list_evaluations(pool: &SqlitePool, limit: i64) -> Result<Vec<Evalu
         .collect())
 }
 
+// Many columns map 1:1 to the stored row; a param struct would be a refactor.
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_export_artifact(
     pool: &SqlitePool,
     id: &str,
@@ -1382,6 +1388,8 @@ pub async fn get_connector_status(pool: &SqlitePool, name: &str) -> Result<Optio
     }))
 }
 
+// Many columns map 1:1 to the stored row; a param struct would be a refactor.
+#[allow(clippy::too_many_arguments)]
 pub async fn insert_ticket_relationship(
     pool: &SqlitePool,
     resource_id: Option<&str>,
@@ -1556,6 +1564,8 @@ pub async fn get_queue_meta(pool: &SqlitePool) -> Result<Vec<Value>> {
         .collect())
 }
 
+// Many columns map 1:1 to the stored row; a param struct would be a refactor.
+#[allow(clippy::too_many_arguments)]
 pub async fn save_incident_lookup(
     pool: &SqlitePool,
     incident_id: &str,
