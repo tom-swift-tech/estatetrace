@@ -97,7 +97,46 @@ fn walkdir(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// Restore `archive` into `dest_profile`.
+///
+/// The whole archive is validated first (opens, every entry safe and readable, a database entry
+/// is present and passes SQLite's integrity check) by extracting it into a staging directory.
+/// Only then are the stale `-wal`/`-shm` sidecars removed and the staged files copied in, so an
+/// invalid archive leaves the destination byte-identical (review M11, spec AC-M11).
 pub fn restore_backup(archive: &Path, dest_profile: &Path) -> Result<()> {
+    let staging = tempfile::tempdir().context("create staging directory for restore")?;
+    let file = File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let mut zip = ZipArchive::new(file).context("read backup archive")?;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        let name = entry
+            .enclosed_name()
+            .ok_or_else(|| anyhow::anyhow!("unsafe path in archive"))?;
+        let outpath = staging.path().join(name);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&outpath)?;
+            continue;
+        }
+        if let Some(parent) = outpath.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut outfile = File::create(&outpath)?;
+        // Reading to the end also verifies the entry's CRC.
+        std::io::copy(&mut entry, &mut outfile)
+            .with_context(|| format!("extract {}", entry.name()))?;
+    }
+    let staged_db = staging.path().join("estatetrace.db");
+    if !staged_db.is_file() {
+        anyhow::bail!("backup archive has no estatetrace.db");
+    }
+    // Check a throwaway copy: opening a WAL-mode database can rewrite its header, and the
+    // restored file must stay byte-identical to the archived one.
+    let scratch = tempfile::tempdir().context("create scratch directory for integrity check")?;
+    let checked_db = scratch.path().join("estatetrace.db");
+    std::fs::copy(&staged_db, &checked_db)?;
+    check_sqlite_integrity(&checked_db)?;
+
+    // Validation passed: from here on the destination is modified.
     std::fs::create_dir_all(dest_profile)?;
     // Remove stale SQLite WAL/SHM sidecars so they cannot corrupt a restored database.
     for sidecar in ["estatetrace.db-wal", "estatetrace.db-shm"] {
@@ -106,26 +145,51 @@ pub fn restore_backup(archive: &Path, dest_profile: &Path) -> Result<()> {
             let _ = std::fs::remove_file(p);
         }
     }
-    let file = File::open(archive)?;
-    let mut zip = ZipArchive::new(file)?;
-    for i in 0..zip.len() {
-        let mut file = zip.by_index(i)?;
-        let name = file
-            .enclosed_name()
-            .map(|p| p.to_path_buf())
-            .ok_or_else(|| anyhow::anyhow!("unsafe path in archive"))?;
-        let outpath = dest_profile.join(name);
-        if file.is_dir() {
-            std::fs::create_dir_all(&outpath)?;
-            continue;
-        }
+    for staged in walkdir(staging.path())? {
+        let rel = staged.strip_prefix(staging.path())?;
+        let outpath = dest_profile.join(rel);
         if let Some(parent) = outpath.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut outfile = File::create(&outpath)?;
-        std::io::copy(&mut file, &mut outfile)?;
+        std::fs::copy(&staged, &outpath)
+            .with_context(|| format!("restore {}", outpath.display()))?;
     }
     Ok(())
+}
+
+/// Open the staged database and run `PRAGMA integrity_check`. Runs on its own thread with its own
+/// runtime: `restore_backup` is synchronous but is called from inside `#[tokio::main]`, where a
+/// nested `block_on` would panic.
+fn check_sqlite_integrity(db_path: &Path) -> Result<()> {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::Connection;
+
+    let path = db_path.to_path_buf();
+    std::thread::spawn(move || -> Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(false);
+            let mut conn = sqlx::SqliteConnection::connect_with(&options)
+                .await
+                .context("backup database is not a readable SQLite file")?;
+            let rows: Vec<(String,)> = sqlx::query_as("PRAGMA integrity_check")
+                .fetch_all(&mut conn)
+                .await
+                .context("backup database failed its integrity check")?;
+            let _ = conn.close().await;
+            if rows.len() == 1 && rows[0].0 == "ok" {
+                Ok(())
+            } else {
+                anyhow::bail!("backup database failed its integrity check: {rows:?}")
+            }
+        })
+    })
+    .join()
+    .map_err(|_| anyhow::anyhow!("database integrity check panicked"))?
 }
 
 #[cfg(test)]
@@ -136,10 +200,22 @@ mod tests {
     use std::fs;
     use std::io::Read;
 
+    /// A real (empty) SQLite file; restore refuses an archive whose database is not one.
+    fn minimal_sqlite_db() -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("min.db");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let pool = estatetrace_db::open_db(&path).await.unwrap();
+            pool.close().await;
+        });
+        fs::read(&path).unwrap()
+    }
+
     fn write_profile(profile: &Path) {
         fs::create_dir_all(profile.join("packs")).unwrap();
         fs::create_dir_all(profile.join("themes")).unwrap();
-        fs::write(profile.join("estatetrace.db"), b"sqlite-placeholder").unwrap();
+        fs::write(profile.join("estatetrace.db"), minimal_sqlite_db()).unwrap();
 
         let settings = SettingsDoc {
             scan_interval_minutes: 30,
@@ -211,5 +287,130 @@ mod tests {
         );
         assert!(dest_profile.path().join("themes/company.yaml").exists());
         assert!(dest_profile.path().join("packs/pilot.json").exists());
+    }
+}
+
+#[cfg(test)]
+mod restore_validation_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+
+    /// Every file under `root` with its bytes, keyed by relative path.
+    fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        walkdir(root)
+            .unwrap()
+            .into_iter()
+            .map(|p| {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                (rel, fs::read(&p).unwrap())
+            })
+            .collect()
+    }
+
+    fn live_profile() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("estatetrace.db"), b"live-db-bytes").unwrap();
+        fs::write(dir.path().join("estatetrace.db-wal"), b"live-wal-bytes").unwrap();
+        fs::write(dir.path().join("estatetrace.db-shm"), b"live-shm-bytes").unwrap();
+        fs::write(dir.path().join("settings.json"), b"{\"live\":true}").unwrap();
+        dir
+    }
+
+    fn zip_with(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut zip = ZipWriter::new(File::create(path).unwrap());
+        for (name, bytes) in entries {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    // AC-M11: a missing archive leaves the profile and its sidecars byte-identical.
+    #[test]
+    fn m11_missing_archive_leaves_profile_untouched() {
+        let profile = live_profile();
+        let before = snapshot(profile.path());
+        let archive = profile.path().join("backups/nope.zip");
+
+        assert!(restore_backup(&archive, profile.path()).is_err());
+
+        assert_eq!(snapshot(profile.path()), before);
+    }
+
+    // AC-M11: a file that is not a zip leaves the profile untouched.
+    #[test]
+    fn m11_corrupt_archive_leaves_profile_untouched() {
+        let profile = live_profile();
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("bad.zip");
+        fs::write(&archive, b"this is not a zip archive").unwrap();
+        let before = snapshot(profile.path());
+
+        assert!(restore_backup(&archive, profile.path()).is_err());
+
+        assert_eq!(snapshot(profile.path()), before);
+    }
+
+    // AC-M11: a zip whose database is not SQLite is refused before anything is touched.
+    #[test]
+    fn m11_archive_with_corrupt_database_leaves_profile_untouched() {
+        let profile = live_profile();
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("garbage-db.zip");
+        zip_with(
+            &archive,
+            &[("estatetrace.db", b"definitely not sqlite, and long enough to look like a file"), ("settings.json", b"{}")],
+        );
+        let before = snapshot(profile.path());
+
+        assert!(restore_backup(&archive, profile.path()).is_err());
+
+        assert_eq!(snapshot(profile.path()), before);
+    }
+
+    // AC-M11: a zip without the database entry is refused.
+    #[test]
+    fn m11_archive_without_database_leaves_profile_untouched() {
+        let profile = live_profile();
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("no-db.zip");
+        zip_with(&archive, &[("settings.json", b"{}")]);
+        let before = snapshot(profile.path());
+
+        assert!(restore_backup(&archive, profile.path()).is_err());
+
+        assert_eq!(snapshot(profile.path()), before);
+    }
+
+    // AC-M11: a valid archive restores fully, replaces stale sidecars, and works from inside an
+    // async runtime (the CLI calls it from `#[tokio::main]`).
+    #[tokio::test]
+    async fn m11_valid_archive_restores_fully_and_drops_stale_sidecars() {
+        let src = tempfile::tempdir().unwrap();
+        let src_pool = estatetrace_db::open_db(&src.path().join("estatetrace.db")).await.unwrap();
+        fs::write(src.path().join("settings.json"), b"{\"restored\":true}").unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("good.zip");
+        create_backup_with_pool(&src_pool, src.path(), &archive).await.unwrap();
+        src_pool.close().await;
+        let profile = live_profile();
+
+        restore_backup(&archive, profile.path()).unwrap();
+
+        assert_eq!(
+            fs::read(profile.path().join("settings.json")).unwrap(),
+            b"{\"restored\":true}"
+        );
+        assert!(!profile.path().join("estatetrace.db-wal").exists());
+        assert!(!profile.path().join("estatetrace.db-shm").exists());
+        // The restored database opens and migrates.
+        let pool = estatetrace_db::open_db(&profile.path().join("estatetrace.db")).await.unwrap();
+        let migrations: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM schema_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(migrations.0 > 0);
+        pool.close().await;
     }
 }
