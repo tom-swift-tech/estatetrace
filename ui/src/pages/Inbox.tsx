@@ -1,6 +1,14 @@
 import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, InboxGroup, InboxResponse, InboxRow, isStale } from "../api";
+import {
+  api,
+  InboxGroup,
+  InboxResponse,
+  InboxRow,
+  isScanRunning,
+  isStale,
+  SCAN_RUNNING_MESSAGE,
+} from "../api";
 
 interface SubscriptionOption {
   subscription: {
@@ -216,7 +224,11 @@ export default function Inbox() {
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : String(e);
       setActionMsg("");
-      setError(`Scan failed to start: ${message}`);
+      setError(
+        isScanRunning(e)
+          ? SCAN_RUNNING_MESSAGE
+          : `Scan failed to start: ${message}`,
+      );
     } finally {
       setScanBusy(false);
     }

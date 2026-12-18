@@ -663,10 +663,10 @@ async fn list_changes(
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut changes = db::list_recent_changes(&state.pool, 200)
+    // L3: the subscription filter runs in SQL before LIMIT, so untracked changes cannot fill the window.
+    let changes = db::list_recent_changes_scoped(&state.pool, &tracked, 200)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    changes.retain(|c| tracked.iter().any(|t| t == c.subscription_id.as_str()));
     Ok(Json(json!({ "changes": changes })))
 }
 
@@ -708,13 +708,13 @@ async fn inbox(
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let changes = db::list_recent_changes(&state.pool, 500)
+    // L3: scoped in SQL before LIMIT (see `list_changes`).
+    let changes = db::list_recent_changes_scoped(&state.pool, &tracked, 500)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let ctx = ClassCtx::load(&state).await;
     let changes: Vec<ChangeEvent> = changes
         .into_iter()
-        .filter(|ch| tracked.iter().any(|t| t == ch.subscription_id.as_str()))
         .filter(|ch| {
             q.subscription_id
                 .as_deref()
@@ -1790,32 +1790,49 @@ async fn import_pack(
         .into_response());
     }
     let content = serde_json::to_value(&pack).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db::save_policy_pack(
-        &state.pool,
-        &pack.id,
-        &pack.name,
-        &pack.revision,
-        pack.owner.as_deref(),
-        Some(&req.reviewed_by),
-        req.activate,
-        &content,
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if req.activate {
-        activate_revision(&state, &pack.id, &pack.revision)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
 
-    // Persist pack file privately using sanitized filename components.
+    // Persist pack file privately using sanitized filename components. The file is written before
+    // the DB save: a write failure returns 500 and nothing is saved (spec §7, review L4).
     let safe_id = sanitize_filename_part(&pack.id);
     let safe_rev = sanitize_filename_part(&pack.revision);
     let path = state
         .profile
         .join("packs")
         .join(format!("{safe_id}-{safe_rev}.yaml"));
-    let _ = std::fs::write(&path, req.yaml.unwrap_or_else(|| serde_yaml::to_string(&pack).unwrap_or_default()));
+    let text = req
+        .yaml
+        .clone()
+        .unwrap_or_else(|| serde_yaml::to_string(&pack).unwrap_or_default());
+    std::fs::write(&path, text).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // With `activate`, save + activate share one transaction; it closes the displaced revision's
+    // open findings with `pack_revision` (review L4, AC-P3-3).
+    if req.activate {
+        db::save_and_activate_policy_pack(
+            &state.pool,
+            &pack.id,
+            &pack.name,
+            &pack.revision,
+            pack.owner.as_deref(),
+            Some(&req.reviewed_by),
+            &content,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        db::save_policy_pack(
+            &state.pool,
+            &pack.id,
+            &pack.name,
+            &pack.revision,
+            pack.owner.as_deref(),
+            Some(&req.reviewed_by),
+            false,
+            &content,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
 
     Ok(Json(json!({
         "activated": req.activate,
@@ -1836,21 +1853,17 @@ async fn load_pilot(
     let pack = pilot_pack();
     let content =
         serde_json::to_value(&pack).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    db::save_policy_pack(
+    db::save_and_activate_policy_pack(
         &state.pool,
         &pack.id,
         &pack.name,
         &pack.revision,
         pack.owner.as_deref(),
         Some("pilot"),
-        true,
         &content,
     )
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    activate_revision(&state, &pack.id, &pack.revision)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!({
         "id": pack.id,
         "revision": pack.revision,
@@ -2344,6 +2357,14 @@ async fn snow_disconnect(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// M12: 400 JSON for a malformed ServiceNow sys_id (from the integrations `InvalidSysId`).
+fn invalid_sys_id_response() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "invalid ServiceNow sys_id" })),
+    )
+}
+
 async fn snow_client(state: &AppState) -> Result<ServiceNowClient, StatusCode> {
     let cfg_val = state
         .settings
@@ -2452,8 +2473,8 @@ async fn snow_lookup(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<SnowLookupReq>,
-) -> Result<Json<Value>, StatusCode> {
-    require_mutation(&state, &headers)?;
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    require_mutation(&state, &headers).map_err(status_json)?;
     let tracked = db::tracked_subscription_ids(&state.pool)
         .await
         .unwrap_or_default();
@@ -2467,6 +2488,12 @@ async fn snow_lookup(
                 "status": "out_of_scope",
                 "tickets": [],
             })));
+        }
+    }
+    // M12: a malformed CI sys_id is refused before any ServiceNow client is built or called.
+    if let Some(ci) = req.ci_sys_id.as_deref() {
+        if estatetrace_integrations::validate_sys_id(ci).is_err() {
+            return Err(invalid_sys_id_response());
         }
     }
     let client = match snow_client(&state).await {
@@ -2539,7 +2566,6 @@ async fn snow_changes_before(
             Json(json!({ "error": "lookback_hours must be between 1 and 720" })),
         ));
     }
-    let client = snow_client(&state).await.map_err(status_json)?;
     // Load incident from cache
     let incidents = db::get_queue_cache(&state.pool, "high_priority_incidents")
         .await
@@ -2554,10 +2580,23 @@ async fn snow_changes_before(
         .map_err(status_json)?;
     let ticket: estatetrace_integrations::SnTicket = serde_json::from_value(incident)
         .map_err(|_| status_json(StatusCode::BAD_REQUEST))?;
+    // M12: validate the CI sys_id before the client is built, so no outbound call is made.
+    if let Some(ci) = ticket.configuration_item_sys_id.as_deref().filter(|s| !s.is_empty()) {
+        if estatetrace_integrations::validate_sys_id(ci).is_err() {
+            return Err(invalid_sys_id_response());
+        }
+    }
+    let client = snow_client(&state).await.map_err(status_json)?;
     let result = client
         .changes_before_incident(&ticket, lookback, Utc::now())
         .await
-        .map_err(|_| status_json(StatusCode::BAD_GATEWAY))?;
+        .map_err(|e| {
+            if e.downcast_ref::<estatetrace_integrations::InvalidSysId>().is_some() {
+                invalid_sys_id_response()
+            } else {
+                status_json(StatusCode::BAD_GATEWAY)
+            }
+        })?;
     db::save_incident_lookup(
         &state.pool,
         &ticket.sys_id,
@@ -4509,6 +4548,62 @@ mod findings_api_tests {
             .unwrap();
         assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
+
+    /// L4 (review): importing revision 2 with `activate` over the active revision 1 closes the
+    /// displaced revision's open findings with `pack_revision`, over HTTP.
+    #[tokio::test]
+    async fn l4_import_with_activate_closes_displaced_revision_findings() {
+        let (app, token, state) = seeded().await;
+        let displaced = |open: &[FindingInterval]| {
+            open.iter().filter(|f| f.pack_id == "PACK-1" && f.pack_revision == "1").count()
+        };
+        let open = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(displaced(&open), 3);
+        let mut pack = serde_json::to_value(pilot_pack()).unwrap();
+        pack["id"] = json!("PACK-1");
+        pack["revision"] = json!("2");
+        let (s, out) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/packs",
+            Some(json!({ "json": pack.to_string(), "reviewed_by": "operator", "activate": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{out}");
+        assert_eq!(out["activated"], json!(true), "{out}");
+        let open = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(displaced(&open), 0);
+        let active = db::active_policy_packs(&state.pool).await.unwrap();
+        assert!(active.iter().any(|p| p["id"] == "PACK-1" && p["revision"] == "2"), "{active:?}");
+        assert!(active.iter().all(|p| p["revision"] != "1"), "{active:?}");
+    }
+
+    /// L4 (review): a pack file that cannot be written surfaces as 500 and the DB save does not
+    /// happen (spec §7). Base code ignored the write error and saved the pack anyway.
+    #[tokio::test]
+    async fn l4_pack_file_write_failure_is_reported_and_saves_nothing() {
+        let (app, token, state) = seeded().await;
+        std::fs::remove_dir_all(state.profile.join("packs")).unwrap();
+        let before = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        let mut pack = serde_json::to_value(pilot_pack()).unwrap();
+        pack["id"] = json!("PACK-1");
+        pack["revision"] = json!("2");
+        let (s, out) = call(
+            &app,
+            &token,
+            "POST",
+            "/api/packs",
+            Some(json!({ "json": pack.to_string(), "reviewed_by": "operator", "activate": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{out}");
+        let active = db::active_policy_packs(&state.pool).await.unwrap();
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(active[0]["revision"], "1");
+        let after = db::list_open_findings(&state.pool, &FindingQuery::default()).await.unwrap();
+        assert_eq!(after.len(), before.len());
+    }
 }
 
 /// Phase 6 API tests: reporting endpoints, readout export and the security-first defaults.
@@ -5062,6 +5157,59 @@ mod reporting_api_tests {
         let text = readout.to_string();
         assert!(!text.contains("OUT-1") && !text.contains("\"99\""), "{text}");
     }
+
+    /// L3 (review): untracked change events newer than the tracked one must not push it out of
+    /// the recent-changes window. Literal bounds: 600 untracked events, window of 200.
+    #[tokio::test]
+    async fn l3_recent_changes_filter_by_scope_before_the_limit() {
+        let (app, token, state) = seeded().await;
+        let base = Utc::now() - Duration::hours(2);
+        db::insert_change_event(
+            &state.pool,
+            &ChangeEvent {
+                id: "chg-l3-tracked".into(),
+                resource_id: ResourceId::new(rid(TRACKED, "l3-tracked")),
+                subscription_id: SubscriptionId::new(TRACKED),
+                source_event_id: Some("test:l3:tracked".into()),
+                label: ChangeLabel::Updated,
+                times: DualTime { event_time: None, observation_time: base },
+                before: None,
+                after: None,
+                property_diffs: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+        for i in 0..600i64 {
+            db::insert_change_event(
+                &state.pool,
+                &ChangeEvent {
+                    id: format!("chg-l3-untracked-{i}"),
+                    resource_id: ResourceId::new(rid(UNTRACKED, &format!("l3-{i}"))),
+                    subscription_id: SubscriptionId::new(UNTRACKED),
+                    source_event_id: Some(format!("test:l3:untracked:{i}")),
+                    label: ChangeLabel::Updated,
+                    times: DualTime {
+                        event_time: None,
+                        observation_time: base + Duration::seconds(i + 1),
+                    },
+                    before: None,
+                    after: None,
+                    property_diffs: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let v = get(&app, &token, "/api/changes").await;
+        let changes = v["changes"].as_array().unwrap();
+        assert!(
+            changes.iter().any(|c| c["id"] == "chg-l3-tracked"),
+            "tracked change displaced by untracked ones: {} rows",
+            changes.len()
+        );
+        assert!(changes.iter().all(|c| c["subscription_id"] == TRACKED), "{v}");
+    }
 }
 
 /// Slice A1 regression tests (HTTP boundary hardening). Literals only; fictional names.
@@ -5306,5 +5454,66 @@ mod a1_http_tests {
         assert_eq!(s, StatusCode::FORBIDDEN);
         let (s, _, _) = send(&app, "GET", "/api/health", Some("localhost:8787"), None, None).await;
         assert_eq!(s, StatusCode::OK);
+    }
+
+    /// M12 (review): a malformed CI sys_id is a 400 JSON error before any ServiceNow call. No
+    /// credentials are stored in tests, so a client build would fail with a different message.
+    #[tokio::test]
+    async fn m12_lookup_rejects_invalid_ci_sys_id_with_400_json() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let app = router(state);
+        let body = json!({
+            "resource_id": "/subscriptions/sub-a/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1",
+            "ci_sys_id": "x&sysparm_limit=1"
+        });
+        let (s, _, v) = send(
+            &app,
+            "POST",
+            "/api/connectors/servicenow/lookup",
+            None,
+            Some(token.as_str()),
+            Some(body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("sys_id"), "{v}");
+    }
+
+    /// M12 (review): the CI of a cached incident is validated before any client or HTTP call.
+    #[tokio::test]
+    async fn m12_changes_before_rejects_invalid_ci_sys_id_with_400_json() {
+        let state = state_in().await;
+        let token = state.session_token.clone();
+        let incident = json!({
+            "sys_id": "0123456789abcdef0123456789abcdef",
+            "number": "INC0000012",
+            "short_description": "test incident",
+            "state": "2",
+            "link": "https://sn.example.invalid/incident.do",
+            "configuration_item_sys_id": "x&sysparm_limit=1",
+            "opened_at": "2026-12-17T10:00:00Z"
+        });
+        db::replace_queue_cache(
+            &state.pool,
+            "high_priority_incidents",
+            "https://sn.example.invalid",
+            &Utc::now().to_rfc3339(),
+            &[("0123456789abcdef0123456789abcdef".to_string(), incident)],
+        )
+        .await
+        .unwrap();
+        let app = router(state);
+        let (s, _, v) = send(
+            &app,
+            "GET",
+            "/api/connectors/servicenow/incidents/INC0000012/changes-before?lookback_hours=48",
+            None,
+            Some(token.as_str()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("sys_id"), "{v}");
     }
 }
