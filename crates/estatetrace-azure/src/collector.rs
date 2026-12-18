@@ -315,6 +315,7 @@ impl Default for Collector {
 
 fn resource_group_tags_query(subscription_id: &str) -> String {
     // KQL string literal: double any single quote (same as the other queries here).
+    let subscription_id = subscription_id.replace('\'', "''");
     format!(
         "ResourceContainers | where type =~ 'microsoft.resources/subscriptions/resourcegroups' and subscriptionId =~ '{subscription_id}' | order by id asc | project id, name, subscriptionId, tags"
     )
